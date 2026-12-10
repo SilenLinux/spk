@@ -55,3 +55,52 @@ func TestPackStage(t *testing.T) {
 		t.Fatal("accepted absolute symlink")
 	}
 }
+
+func TestRootlessRecipe(t *testing.T) {
+	image := os.Getenv("SPK_TEST_PODMAN_IMAGE")
+	if image == "" {
+		t.Skip("set SPK_TEST_PODMAN_IMAGE to a local Linux image with Bash")
+	}
+	work := t.TempDir()
+	if err := os.Mkdir(filepath.Join(work, "src"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "src/hello"), []byte("#!/bin/sh\necho hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	recipe := `name=hello
+version=1.0
+release=1
+arch=x86_64
+description="Shell recipe test"
+license=MIT
+local_source=src
+build() {
+    test "$(id -u)" -ne 0
+    cp "$srcdir/hello" "$builddir/hello"
+}
+package() {
+    install -Dm755 "$builddir/hello" "$pkgdir/usr/bin/hello"
+}
+`
+	if err := os.WriteFile(filepath.Join(work, "SPKBUILD"), []byte(recipe), 0644); err != nil {
+		t.Fatal(err)
+	}
+	binary, err := runRecipe(work, image, false)
+	if err != nil {
+		logs, _ := filepath.Glob(filepath.Join(work, "*.log"))
+		for _, path := range logs {
+			raw, _ := os.ReadFile(path)
+			t.Log(string(raw))
+		}
+		t.Fatal(err)
+	}
+	target := testRoot(t)
+	var out, diag bytes.Buffer
+	if status := run([]string{"--root", target, "get", binary}, &out, &diag); status != 0 {
+		t.Fatalf("install exit %d: %s", status, &diag)
+	}
+	if raw, err := os.ReadFile(filepath.Join(target, "usr/bin/hello")); err != nil || string(raw) != "#!/bin/sh\necho hello\n" {
+		t.Fatalf("installed file = %q: %v", raw, err)
+	}
+}

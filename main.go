@@ -95,10 +95,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if len(args) != 0 {
 			return usage(command + " takes no arguments")
 		}
-		if command != "sync" {
+		switch command {
+		case "build":
+			err = buildRecipe(stdout)
+		case "sync":
+			err = queryRepository(command, "", stdout)
+		default:
 			return pending()
 		}
-		err = queryRepository(command, "", stdout)
 	default:
 		return usage("unknown command " + command)
 	}

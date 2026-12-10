@@ -30,9 +30,17 @@ Ed25519 `public_key` in `~/.config/spk/repository.toml` or
 `spk search hello`. With a synced index, `spk --root "$target" get hello`
 resolves and installs dependencies too.
 
-See [SPEC.md](SPEC.md) for the formats. Live-system upgrades and recipe
-builds are in development.
+See [SPEC.md](SPEC.md) for the formats. Live-system upgrades are in
+development.
 
 Use `spk pack METADATA.toml ROOT` to package an already staged filesystem.
 See the metadata fields in [SPEC.md](SPEC.md). SPK calculates the installed
 size and checks the finished archive.
+
+For a recipe build, set `SPK_BUILD_IMAGE` to the verified digest of
+`ghcr.io/silenlinux/build` and run `spk build` next to `SPKBUILD`.
+It runs the recipe as a regular user inside rootless Podman and writes a
+verified binary package in the recipe directory. On failure it keeps a
+build log there. The image must contain the recipe's dependencies. SPK checks
+them against `/usr/share/spk/build-packages` before compiling. The official
+image and automatic build dependency provisioning are still in development.
