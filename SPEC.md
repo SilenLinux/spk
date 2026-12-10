@@ -187,4 +187,6 @@ under `etc/` and leaves shared directories in place. It refuses to remove
 required and essential packages. A later phase will add live-root operations
 and upgrades. Standalone queries and cache use the user's XDG config and
 cache directories. System-wide repository configuration, build isolation,
-expanded filesystem metadata and package generation are pending.
+expanded filesystem metadata are pending. To package a staged tree, run
+`spk pack METADATA.toml ROOT`. It generates the regular file manifest,
+calculates installed size and validates the resulting archive.

@@ -2,3 +2,6 @@
 /build/
 /out/
 *.test
+
+*HANDOFF*.md
+STATUS.md

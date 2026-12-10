@@ -22,6 +22,7 @@ Usage:
   spk update
   spk build
   spk verify FILE.spk
+  spk pack METADATA.toml ROOT
   spk --root /path/to/silen get ./FILE.spk
   spk --root /path/to/silen rm PACKAGE
   spk --root /path/to/silen ls
@@ -65,6 +66,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return usage("version takes no arguments")
 		}
 		fmt.Fprintln(stdout, "spk "+version)
+	case "pack":
+		if len(args) != 2 {
+			return usage("pack expects a metadata file and a staging root")
+		}
+		err = packCommand(args[0], args[1], stdout)
 	case "verify", "search", "info", "get", "rm":
 		if len(args) != 1 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 			return usage(command + " expects one argument")
