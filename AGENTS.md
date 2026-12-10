@@ -20,3 +20,15 @@ Keep spk simple and natural.
 - Never fake package, signature, index or install success.
 - Never source or `eval` a repository index. Parse it as literal data.
 - There is one official rolling repository. Don't add stable or testing channels.
+
+## Git workflow
+
+- Check Git status and fetch the target branch before committing. Review
+  incoming changes before pushing. Preserve unrelated work.
+- Commit completed, tested changes with a short message and push directly
+  to the existing branch used for the work. Routine pushes need no separate
+  confirmation, pull request or new branch.
+- External contributors can submit pull requests.
+- Force-push only with explicit instructions from the repository owner.
+- Keep handoffs, internal reports, generated artifacts and credentials out
+  of Git.
