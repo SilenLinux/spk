@@ -4,65 +4,29 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 )
 
 const version = "0.1.0"
 
-const (
-	exitUsage   = 2
-	exitPending = 3
-)
-
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "spk "+version+" - Silen package manager")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  spk get PACKAGE")
-	fmt.Fprintln(w, "  spk rm PACKAGE")
-	fmt.Fprintln(w, "  spk ls")
-	fmt.Fprintln(w, "  spk ls -a")
-	fmt.Fprintln(w, "  spk search PACKAGE")
-	fmt.Fprintln(w, "  spk info PACKAGE")
-	fmt.Fprintln(w, "  spk sync")
-	fmt.Fprintln(w, "  spk update")
-	fmt.Fprintln(w, "  spk build")
-	fmt.Fprintln(w, "  spk help")
-	fmt.Fprintln(w, "  spk version")
-}
+	fmt.Fprintln(w, `spk `+version+` - Silen package manager
 
-func pending(w io.Writer, command string) int {
-	fmt.Fprintf(w, "spk: '%s' is not implemented yet\n", command)
-	return exitPending
-}
-
-func usageError(w io.Writer, message string) int {
-	fmt.Fprintf(w, "spk: %s\n\n", message)
-	printUsage(w)
-	return exitUsage
-}
-
-func oneArgument(args []string, command string, stderr io.Writer) int {
-	if len(args) != 1 {
-		return usageError(stderr, "'"+command+"' expects exactly one package name")
-	}
-	return pending(stderr, command)
-}
-
-func noArguments(args []string, command string, stderr io.Writer) int {
-	if len(args) != 0 {
-		return usageError(stderr, "'"+command+"' takes no arguments")
-	}
-	return pending(stderr, command)
-}
-
-func commandLs(args []string, stderr io.Writer) int {
-	if len(args) == 0 {
-		return pending(stderr, "ls")
-	}
-	if len(args) == 1 && args[0] == "-a" {
-		return pending(stderr, "ls -a")
-	}
-	return usageError(stderr, "'ls' accepts only the optional -a flag")
+Usage:
+  spk get PACKAGE
+  spk rm PACKAGE
+  spk ls [-a]
+  spk search PACKAGE
+  spk info PACKAGE
+  spk sync
+  spk update
+  spk build
+  spk verify FILE.spk
+  spk --root /path/to/silen get ./FILE.spk
+  spk --root /path/to/silen rm PACKAGE
+  spk --root /path/to/silen ls
+  spk --help
+  spk --version`)
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -71,25 +35,89 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	command := args[0]
-	args = args[1:]
-
-	switch command {
-	case "help", "-h", "--help":
-		printUsage(stdout)
-		return 0
-	case "version", "--version":
-		fmt.Fprintln(stdout, "spk "+version)
-		return 0
-	case "ls":
-		return commandLs(args, stderr)
-	case "get", "rm", "search", "info":
-		return oneArgument(args, command, stderr)
-	case "sync", "update", "build":
-		return noArguments(args, command, stderr)
-	default:
-		return usageError(stderr, "unknown command '"+command+"'")
+	command, args := args[0], args[1:]
+	usage := func(message string) int {
+		fmt.Fprintln(stderr, "spk:", message)
+		printUsage(stderr)
+		return 2
 	}
+	pending := func() int {
+		fmt.Fprintf(stderr, "spk: '%s' is not implemented yet\n", command)
+		return 3
+	}
+	var err error
+	switch command {
+	case "--root":
+		if len(args) == 2 && args[1] == "ls" {
+			err = targetCommand(args[0], args[1], "", stdout)
+		} else if len(args) == 3 && (args[1] == "get" || args[1] == "rm") {
+			err = targetCommand(args[0], args[1], args[2], stdout)
+		} else {
+			return usage("--root expects a path followed by get, rm or ls")
+		}
+	case "help", "-h", "--help":
+		if len(args) != 0 {
+			return usage("help takes no arguments")
+		}
+		printUsage(stdout)
+	case "version", "--version":
+		if len(args) != 0 {
+			return usage("version takes no arguments")
+		}
+		fmt.Fprintln(stdout, "spk "+version)
+	case "verify", "search", "info", "get", "rm":
+		if len(args) != 1 || args[0] == "" || strings.HasPrefix(args[0], "-") {
+			return usage(command + " expects one argument")
+		}
+		switch command {
+		case "verify":
+			err = verifyFile(args[0], stdout)
+		case "get", "rm":
+			err = fmt.Errorf("%s requires --root and an isolated Silen root", command)
+		default:
+			err = queryRepository(command, args[0], stdout)
+		}
+	case "ls":
+		if len(args) == 0 {
+			return pending()
+		}
+		if len(args) != 1 || args[0] != "-a" {
+			return usage("ls accepts only the optional -a flag")
+		}
+		err = queryRepository(command, "", stdout)
+	case "sync", "update", "build":
+		if len(args) != 0 {
+			return usage(command + " takes no arguments")
+		}
+		if command != "sync" {
+			return pending()
+		}
+		err = queryRepository(command, "", stdout)
+	default:
+		return usage("unknown command " + command)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "spk:", err)
+		return 1
+	}
+	return 0
+}
+
+func verifyFile(name string, stdout io.Writer) error {
+	if !strings.HasSuffix(name, ".spk") {
+		return fmt.Errorf("expected a .spk file")
+	}
+	f, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	m, err := readPackage(f)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, m.filename())
+	return err
 }
 
 func main() {

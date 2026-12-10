@@ -1,0 +1,452 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+
+	"github.com/pelletier/go-toml/v2"
+)
+
+const maxIndex = 16 << 20
+
+type repository struct {
+	URL       string `toml:"url"`
+	PublicKey string `toml:"public_key"`
+}
+
+type record struct {
+	metadata
+	Filename string
+	SHA256   string
+	URL      string
+}
+
+type index struct {
+	Serial  uint64
+	Records []record
+}
+
+func httpsURL(value string) bool {
+	u, err := url.Parse(value)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" &&
+		u.User == nil && u.Fragment == "" && !strings.ContainsAny(value, " \\")
+}
+
+func parseIndex(raw []byte) ([]record, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if raw[len(raw)-1] != '\n' {
+		return nil, errors.New("index lacks final newline")
+	}
+	keys := []string{"name", "version", "release", "arch", "depends", "filename", "sha256", "url"}
+	var records []record
+	filenames := map[string]bool{}
+	for block := range strings.SplitSeq(string(raw[:len(raw)-1]), "\n\n") {
+		lines := strings.Split(block, "\n")
+		if len(lines) != len(keys) {
+			return nil, errors.New("index record must contain exactly eight lines")
+		}
+		var values [8]string
+		for i, key := range keys {
+			value, ok := strings.CutPrefix(lines[i], key+"=\"")
+			if !ok || !strings.HasSuffix(value, "\"") {
+				return nil, fmt.Errorf("expected %s on line %d of index record", key, i+1)
+			}
+			value = strings.TrimSuffix(value, "\"")
+			if strings.ContainsAny(value, "\"\\$`") || strings.ContainsFunc(value, unicode.IsControl) {
+				return nil, fmt.Errorf("invalid %s in index record", key)
+			}
+			values[i] = value
+		}
+		release, err := strconv.Atoi(values[2])
+		if err != nil || release <= 0 || strconv.Itoa(release) != values[2] ||
+			!packageName.MatchString(values[0]) || !versionText.MatchString(values[1]) || values[3] != "x86_64" {
+			return nil, errors.New("invalid package identity in index")
+		}
+		var deps []string
+		if values[4] != "" {
+			deps = strings.Split(values[4], " ")
+			seen := map[string]bool{}
+			for _, dep := range deps {
+				if !packageName.MatchString(dep) || seen[dep] {
+					return nil, fmt.Errorf("invalid or duplicate index dependency %q", dep)
+				}
+				seen[dep] = true
+			}
+		}
+		m := metadata{Name: values[0], Version: values[1], Release: release, Architecture: values[3], Depends: deps}
+		r := record{metadata: m, Filename: values[5], SHA256: values[6], URL: values[7]}
+		if r.Filename != m.filename() || filenames[r.Filename] || !digestText.MatchString(r.SHA256) || !httpsURL(r.URL) {
+			return nil, fmt.Errorf("invalid or duplicate filename, digest or URL for %q", m.Name)
+		}
+		filenames[r.Filename] = true
+		records = append(records, r)
+	}
+	slices.SortFunc(records, func(a, b record) int {
+		if order := cmp.Compare(a.Name, b.Name); order != 0 {
+			return order
+		}
+		if order := compareVersion(b.Version, a.Version); order != 0 {
+			return order
+		}
+		return cmp.Compare(b.Release, a.Release)
+	})
+	return records, nil
+}
+
+func compareVersion(a, b string) int {
+	digit := func(c byte) bool { return c >= '0' && c <= '9' }
+	for i, j := 0, 0; i < len(a) || j < len(b); {
+		if (i < len(a) && a[i] == '~') || (j < len(b) && b[j] == '~') {
+			switch {
+			case i == len(a) || a[i] != '~':
+				return 1
+			case j == len(b) || b[j] != '~':
+				return -1
+			default:
+				i++
+				j++
+				continue
+			}
+		}
+		if i == len(a) || j == len(b) {
+			return cmp.Compare(len(a)-i, len(b)-j)
+		}
+		if digit(a[i]) && digit(b[j]) {
+			endA, endB := i+1, j+1
+			for endA < len(a) && digit(a[endA]) {
+				endA++
+			}
+			for endB < len(b) && digit(b[endB]) {
+				endB++
+			}
+			numA, numB := strings.TrimLeft(a[i:endA], "0"), strings.TrimLeft(b[j:endB], "0")
+			if order := cmp.Compare(len(numA), len(numB)); order != 0 {
+				return order
+			}
+			if order := cmp.Compare(numA, numB); order != 0 {
+				return order
+			}
+			i, j = endA, endB
+			continue
+		}
+		if order := cmp.Compare(a[i], b[j]); order != 0 {
+			return order
+		}
+		i++
+		j++
+	}
+	return cmp.Compare(a, b)
+}
+
+func verifyIndex(raw, key []byte) (index, error) {
+	var result index
+	line, signed, ok := bytes.Cut(raw, []byte("\n"))
+	sig, err := hex.DecodeString(string(line))
+	if !ok || len(line) != 2*ed25519.SignatureSize || err != nil ||
+		len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, signed, sig) {
+		return result, errors.New("invalid repository signature")
+	}
+	header, records, ok := bytes.Cut(signed, []byte("\n"))
+	serial, err := strconv.ParseUint(strings.TrimPrefix(string(header), "SPK1 "), 10, 64)
+	if !ok || err != nil || serial == 0 || string(header) != fmt.Sprintf("SPK1 %d", serial) {
+		return result, errors.New("invalid repository index header")
+	}
+	result.Serial = serial
+	result.Records, err = parseIndex(records)
+	return result, err
+}
+
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err == nil && int64(len(data)) > limit {
+		err = errors.New("input exceeds size limit")
+	}
+	return data, err
+}
+
+func readBoundedFile(name string, limit int64) ([]byte, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readLimited(f, limit)
+}
+
+func localRepository() (repository, []byte, string, error) {
+	var repo repository
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return repo, nil, "", err
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return repo, nil, "", err
+	}
+	name := filepath.Join(config, "spk", "repository.toml")
+	raw, err := readBoundedFile(name, maxMetadata)
+	if err != nil {
+		return repo, nil, "", fmt.Errorf("repository configuration: %w", err)
+	}
+	if err := toml.NewDecoder(bytes.NewReader(raw)).DisallowUnknownFields().Decode(&repo); err != nil {
+		return repo, nil, "", err
+	}
+	key, err := hex.DecodeString(repo.PublicKey)
+	if err != nil || len(key) != ed25519.PublicKeySize || !httpsURL(repo.URL) {
+		return repo, nil, "", errors.New("repository needs an HTTPS url and a hex Ed25519 public_key")
+	}
+	return repo, key, filepath.Join(cache, "spk", "index.signed"), nil
+}
+
+func repositoryClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 || !httpsURL(req.URL.String()) {
+				return errors.New("unsafe repository redirect")
+			}
+			return nil
+		},
+	}
+}
+
+func downloadIndex(address string) ([]byte, error) {
+	response, err := repositoryClient(45 * time.Second).Get(address)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("repository HTTP status %d", response.StatusCode)
+	}
+	return readLimited(response.Body, maxIndex)
+}
+
+func cacheIndex(name string, key, raw []byte) error {
+	next, err := verifyIndex(raw, key)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(name)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(name+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	previous, err := readBoundedFile(name, maxIndex)
+	switch {
+	case err == nil:
+		current, err := verifyIndex(previous, key)
+		if err != nil {
+			return fmt.Errorf("cached index: %w", err)
+		}
+		if next.Serial < current.Serial || (next.Serial == current.Serial && !bytes.Equal(previous, raw)) {
+			return errors.New("repository index went backwards or reused a serial")
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".index-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(raw)
+	err = errors.Join(writeErr, tmp.Sync(), tmp.Close())
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), name); err != nil {
+		return err
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return parent.Sync()
+}
+
+func queryRepository(command, term string, stdout io.Writer) error {
+	repo, key, name, err := localRepository()
+	if err != nil {
+		return err
+	}
+	if command == "sync" {
+		raw, err := downloadIndex(repo.URL)
+		if err != nil {
+			return err
+		}
+		return cacheIndex(name, key, raw)
+	}
+	raw, err := readBoundedFile(name, maxIndex)
+	if err != nil {
+		return fmt.Errorf("cached index (run spk sync): %w", err)
+	}
+	idx, err := verifyIndex(raw, key)
+	if err != nil {
+		return err
+	}
+	found := false
+	var last string
+	for _, r := range idx.Records {
+		if r.Name == last {
+			continue
+		}
+		last = r.Name
+		switch command {
+		case "info":
+			if r.Name != term {
+				continue
+			}
+			_, err = fmt.Fprintf(stdout, "%s %s-%d %s\nDepends: %s\nFile: %s\nSHA256: %s\n",
+				r.Name, r.Version, r.Release, r.Architecture, strings.Join(r.Depends, " "), r.Filename, r.SHA256)
+			return err
+		case "search", "ls":
+			if strings.Contains(r.Name, term) {
+				found = true
+				if _, err := fmt.Fprintf(stdout, "%s %s-%d\n", r.Name, r.Version, r.Release); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if !found && command != "ls" {
+		return fmt.Errorf("no package matching %q", term)
+	}
+	return nil
+}
+
+func installFromRepository(root *os.Root, db *database, tx *transaction, name string) error {
+	if !packageName.MatchString(name) {
+		return fmt.Errorf("invalid package name %q", name)
+	}
+	if _, exists := db.Packages[name]; exists {
+		return fmt.Errorf("%s is already installed (upgrades are pending)", name)
+	}
+	_, key, cache, err := localRepository()
+	if err != nil {
+		return err
+	}
+	raw, err := readBoundedFile(cache, maxIndex)
+	if err != nil {
+		return fmt.Errorf("cached index (run spk sync): %w", err)
+	}
+	idx, err := verifyIndex(raw, key)
+	if err != nil {
+		return err
+	}
+	packages, err := resolve(idx.Records, db.Packages, name)
+	if err != nil {
+		return err
+	}
+	for _, r := range packages {
+		archive, err := cachePackage(filepath.Join(filepath.Dir(cache), "packages"), r)
+		if err != nil {
+			return fmt.Errorf("%s: %w", r.Name, err)
+		}
+		if err := planInstall(root, db, tx, archive, &r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolve(records []record, installed map[string]installedPackage, name string) ([]record, error) {
+	latest := map[string]record{}
+	for _, r := range records {
+		if _, exists := latest[r.Name]; !exists {
+			latest[r.Name] = r
+		}
+	}
+	var result []record
+	const visiting, done = 1, 2
+	seen := map[string]int{}
+	var visit func(string) error
+	visit = func(name string) error {
+		if _, exists := installed[name]; exists || seen[name] == done {
+			return nil
+		}
+		if seen[name] == visiting {
+			return fmt.Errorf("dependency cycle involving %q", name)
+		}
+		r, exists := latest[name]
+		if !exists {
+			return fmt.Errorf("package %q is missing from the index", name)
+		}
+		seen[name] = visiting
+		for _, dep := range r.Depends {
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+		seen[name] = done
+		result = append(result, r)
+		return nil
+	}
+	err := visit(name)
+	return result, err
+}
+
+func cachePackage(dir string, r record) (string, error) {
+	const maxDownload = 68 << 30
+	name := filepath.Join(dir, r.SHA256+".spk")
+	if _, err := os.Lstat(name); err == nil {
+		return name, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	response, err := repositoryClient(30 * time.Minute).Get(r.URL)
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("package HTTP status %d", response.StatusCode)
+	}
+	if response.ContentLength > maxDownload {
+		return "", errors.New("package download exceeds size limit")
+	}
+	tmp, err := os.CreateTemp(dir, ".package-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	hash := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(response.Body, maxDownload+1))
+	err = errors.Join(copyErr, tmp.Sync(), tmp.Close())
+	if err != nil {
+		return "", err
+	}
+	if n > maxDownload || fmt.Sprintf("%x", hash.Sum(nil)) != r.SHA256 {
+		return "", errors.New("package download does not match the signed SHA-256")
+	}
+	return name, os.Rename(tmp.Name(), name)
+}

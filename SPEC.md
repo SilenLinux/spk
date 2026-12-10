@@ -1,9 +1,8 @@
 # SPK package and repository format
 
-Draft 0. Not implemented and not a compatibility promise.
-
-SPK supports binary packages and source builds. Source builds use Bash
-SPKBUILD recipes. All packages go into one official rolling repository.
+The format is still in development. Normal installs and updates use binary
+packages. Contributors will use `spk build` to build binaries from SPKBUILD
+recipes in a rootless Podman container.
 
 ## Package name
 
@@ -36,8 +35,12 @@ hello-2.12.1-1-x86_64.spk
 under `root/`. `root/` mirrors the filesystem, so `/usr/bin/hello` becomes
 `root/usr/bin/hello`.
 
-We want deterministic entries, `root:root` ownership and fixed timestamps. That
-part isn't implemented yet.
+The reader accepts regular files, directories and relative symlinks. Tar payload
+entries use numeric ownership 0:0 and permission bits 0000 through 0777.
+Absolute symlinks, links that escape the package root, hard links, device
+nodes, sparse files and extended attributes are rejected. Use ordinary
+directories and no symlink parents. For installation, directories must use
+0755. Installed files belong to the user running SPK against the target.
 
 ## metadata.toml
 
@@ -86,8 +89,11 @@ Example:
 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08  usr/bin/hello
 ```
 
-Symlink and directory handling is still open. Verification must fail closed if
-a file is missing, extra or different.
+The manifest covers every regular file and ends each entry with a newline.
+Paths are canonical UTF-8. `installed_size` is the sum of regular file
+sizes. The binary SHA-256 from the signed index also covers paths, symlink
+targets, modes and metadata. `spk verify` checks the archive and manifest
+internally. It does not authenticate a local file.
 
 ## Source packages
 
@@ -97,8 +103,8 @@ binary `.spk` file. Source recipes live in the packages repo and follow its
 
 ## Repository index
 
-The repository index is a plain text file named `index.txt`. Each record has
-exactly eight lines in this order:
+The repository record data is plain text. Each record has exactly eight lines
+in this order:
 
 ```bash
 name="hello"
@@ -107,7 +113,7 @@ release="1"
 arch="x86_64"
 depends="glibc"
 filename="hello-2.12.1-1-x86_64.spk"
-sha256="8d99142afd92576f30b0cd7cb42a8dc6809998bc5d607d88761f512e26c7db20"
+sha256="<binary package SHA-256>"
 url="https://github.com/SilenLinux/packages/releases/download/..."
 ```
 
@@ -119,59 +125,66 @@ Rules:
 - Every line is exactly `key="value"` followed by a newline.
 - Values are literal text. There are no escapes, variable expansions, command
   substitutions or shell expressions.
-- Values cannot contain a double quote, backslash, control character or
-  newline.
+- Values cannot contain quotes used as delimiters, backslashes, dollar signs,
+  backticks or control characters.
 - `depends` is a space-separated list of package names. It may be empty.
-- `release` is a decimal integer.
+- `release` is a positive decimal integer without leading zeros.
 - `arch` is `x86_64`.
 - `sha256` is 64 lowercase hex characters.
-- `filename` is a basename, not a path.
-- `url` is an absolute URL.
+- `filename` matches the package identity exactly.
+- `url` is an absolute HTTPS URL without user info or fragments.
 
-The index generator is a Bash script that writes literal values with `printf`.
-SPK parses the index as data. It must never source the file, run it through
-`eval`, or pass values to a shell.
+SPK parses the index as data. It never evaluates the file or passes its values
+to a shell. The Bash generator is pending.
 
 The parser must reject malformed lines, unknown or duplicate keys, missing keys
 and the wrong key order. A failed check stops the operation.
 
-Index signing is planned as `index.txt.sig`. Until signing and verification
-exist, don't treat an index as trusted.
+### Signing
 
-## Paths
+Publish a single `index.signed` file after all referenced binary assets are
+available. The first line holds 128 hex characters for an Ed25519 signature.
+The signature covers every byte after the first newline. The signed data
+starts with `SPK1 N\n`, where `N` is a positive decimal serial without leading
+zeros, then the records. An empty index ends directly after the header.
+Increase the serial with every content change.
 
-```text
-/etc/spk/              config
-/etc/spk/repos.d/      repo definitions
-/var/lib/spk/          installed state
-/var/cache/spk/        package cache
-/var/log/spk/          logs
-```
+SPK uses the configured public key and verifies the signature before parsing
+the records. It saves the complete verified file with an atomic rename and
+rejects lower serials and changes at a cached serial. This state only applies
+while the cache is present. Fresh clients depend on the trusted HTTPS
+publisher for freshness. There is no automated publisher or key rotation yet.
 
-## Commands
+### Versions
 
-```bash
-spk get PACKAGE     # install
-spk rm PACKAGE      # remove
-spk ls              # list installed
-spk ls -a           # list all entries
-spk search PACKAGE  # search the rolling repo
-spk info PACKAGE    # show metadata
-spk sync            # fetch and verify the repo index
-spk update          # upgrade installed packages
-spk build           # build the recipe in this dir
-```
+Compare decimal runs numerically without integer conversion. Compare other
+bytes in ASCII order. A tilde sorts before every other byte and before the
+end of the version. Otherwise the shorter version sorts first when one is a
+prefix. If numeric runs compare equal, the full version strings break ties
+in byte order. Release numbers break ties for identical versions.
 
-The skeleton accepts these commands but returns exit code 3 with `not
-implemented` for package operations. It doesn't fake success.
+## Installed state
 
-## Security and transactions
+The explicit `--root` path must point to a dedicated, unmounted directory
+with a marker created by the target's owner. SPK checks ownership and
+permissions on package parent directories and uses Go's confined root
+operations. Package payload paths for this stage start with `usr/`, `boot/`
+or `etc/`. `etc/spk` belongs to SPK. Prepare the development root as shown
+in the README.
 
-- Package and repository signatures must fail closed.
-- No keys or signatures are generated until the real pipeline exists.
-- Install, remove and update must be transactional and recoverable.
-- Package files and indexes are untrusted input. Validate paths and hashes.
-- One rolling repository is official. There are no public testing or stable
-  channels.
+SPK records metadata, owned paths, modes and fingerprints in
+`var/lib/spk/installed.json` inside the target. JSON keeps this small
+database inspectable. An exclusive file lock serializes operations. The
+journal and staged files share the target filesystem. The database is
+replaced atomically after file changes have been synced. If an operation
+stops early, the next command uses the journal and database generation to
+restore the previous state or finish cleanup. This requires a filesystem
+with hard links and directory sync support. The target must be dedicated
+to SPK while a transaction is running.
 
-Codex owns this work.
+Install refuses existing unowned files. Removal preserves edited files
+under `etc/` and leaves shared directories in place. It refuses to remove
+required and essential packages. A later phase will add live-root operations
+and upgrades. Standalone queries and cache use the user's XDG config and
+cache directories. System-wide repository configuration, build isolation,
+expanded filesystem metadata and package generation are pending.

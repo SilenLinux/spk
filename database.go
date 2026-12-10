@@ -1,0 +1,595 @@
+package main
+
+import (
+	"archive/tar"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+const (
+	stateDir = "var/lib/spk"
+	txDir    = stateDir + "/transaction"
+	dbPath   = stateDir + "/installed.json"
+)
+
+type installedPackage struct {
+	Metadata metadata
+	Files    map[string]installedFile
+}
+
+type installedFile struct {
+	Mode uint32
+	Hash string
+}
+
+type database struct {
+	Generation uint64
+	Packages   map[string]installedPackage
+}
+
+type transaction struct {
+	Generation uint64
+	Install    bool
+	Files      []string
+	Dirs       []string
+}
+
+func trustedDir(root *os.Root, name string) error {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode().Perm()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("%q must be a directory owned by the current user without group or public write access", name)
+	}
+	return nil
+}
+
+func openTarget(name string) (*os.Root, error) {
+	if !filepath.IsAbs(name) || filepath.Clean(name) != name || name == "/" {
+		return nil, errors.New("--root needs an absolute, canonical path to an isolated Silen root")
+	}
+	canonical, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		return nil, err
+	}
+	if canonical != name {
+		return nil, errors.New("--root must not traverse symlinks")
+	}
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	for line := range strings.SplitSeq(string(mounts), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		mount, err := strconv.Unquote("\"" + fields[4] + "\"")
+		if err != nil {
+			return nil, fmt.Errorf("invalid mount table entry: %w", err)
+		}
+		if mount == name || strings.HasPrefix(mount, name+"/") {
+			return nil, errors.New("SPK currently requires a disposable root directory without mount points")
+		}
+	}
+	root, err := os.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	dirs := []string{".", "etc", "etc/spk", "var", "var/lib"}
+	for _, dir := range dirs {
+		if err := trustedDir(root, dir); err != nil {
+			root.Close()
+			return nil, err
+		}
+	}
+	marker, err := root.Lstat("etc/spk/root")
+	if err != nil || !marker.Mode().IsRegular() || marker.Size() != 19 ||
+		marker.Mode().Perm()&0022 != 0 || marker.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		root.Close()
+		return nil, errors.New("missing or unsafe etc/spk/root marker")
+	}
+	data, err := root.ReadFile("etc/spk/root")
+	if err != nil || string(data) != "silen-independent1\n" {
+		root.Close()
+		return nil, errors.New("invalid Silen root marker")
+	}
+	return root, nil
+}
+
+func readState(root *os.Root, name string, value any) error {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 ||
+		info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("unsafe state file %q", name)
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := readLimited(f, 64<<20)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, value)
+}
+
+func writeState(root *os.Root, name string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	if len(raw) > 64<<20 {
+		return errors.New("SPK state exceeds size limit")
+	}
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(raw)
+	return errors.Join(writeErr, f.Sync(), f.Close())
+}
+
+func syncDir(root *os.Root, name string) error {
+	dir, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+func ownedPath(name string) bool {
+	return validPath(name) && (strings.HasPrefix(name, "usr/") || strings.HasPrefix(name, "etc/") ||
+		strings.HasPrefix(name, "boot/")) && name != "etc/spk" && !strings.HasPrefix(name, "etc/spk/")
+}
+
+func targetCommand(target, command, argument string, stdout io.Writer) error {
+	root, err := openTarget(target)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Mkdir(stateDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if err := trustedDir(root, stateDir); err != nil {
+		return err
+	}
+	lock, err := root.OpenFile(stateDir+"/lock", syscall.O_NOFOLLOW|os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	info, err := lock.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 ||
+		info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return errors.New("unsafe SPK lock file")
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+
+	db := database{Packages: map[string]installedPackage{}}
+	if err := readState(root, dbPath, &db); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if db.Packages == nil {
+		return errors.New("invalid installed package database")
+	}
+	if err := recoverTransaction(root, db.Generation); err != nil {
+		return fmt.Errorf("transaction recovery: %w", err)
+	}
+	if command == "ls" {
+		var names []string
+		for name := range db.Packages {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			m := db.Packages[name].Metadata
+			if _, err := fmt.Fprintf(stdout, "%s %s-%d\n", m.Name, m.Version, m.Release); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := root.Mkdir(txDir, 0700); err != nil {
+		return err
+	}
+	tx := transaction{Generation: db.Generation + 1, Install: command == "get"}
+	var operationErr error
+	if tx.Install {
+		if strings.Contains(argument, "/") {
+			operationErr = planInstall(root, &db, &tx, argument, nil)
+		} else {
+			operationErr = installFromRepository(root, &db, &tx, argument)
+		}
+	} else {
+		operationErr = planRemove(root, &db, &tx, argument)
+	}
+	if operationErr == nil {
+		operationErr = commitTransaction(root, &db, tx)
+	}
+	var saved database
+	err = readState(root, dbPath, &saved)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(operationErr, err)
+	}
+	return errors.Join(operationErr, recoverTransaction(root, saved.Generation))
+}
+
+func planInstall(root *os.Root, db *database, tx *transaction, archive string, expected *record) error {
+	if !strings.HasSuffix(archive, ".spk") {
+		return errors.New("expected a local .spk package")
+	}
+	input, err := os.OpenFile(archive, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	inputInfo, err := input.Stat()
+	if err != nil {
+		return err
+	}
+	if !inputInfo.Mode().IsRegular() {
+		return errors.New("local package must be a regular file")
+	}
+	members := map[string]installedFile{}
+	dirs := map[string]bool{}
+	hash := sha256.New()
+	m, err := scanPackage(io.TeeReader(input, hash), func(h *tar.Header, name string, content io.Reader) error {
+		if name == "usr" || name == "etc" || name == "boot" {
+			if h.Typeflag != tar.TypeDir {
+				return fmt.Errorf("top-level path %q must be a directory", name)
+			}
+		} else if !ownedPath(name) {
+			return fmt.Errorf("package path %q is reserved or outside usr, etc and boot", name)
+		}
+		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+			dirs[dir] = true
+		}
+		if h.Typeflag == tar.TypeDir {
+			if h.Mode != 0755 {
+				return fmt.Errorf("package directory %q must have mode 0755", name)
+			}
+			dirs[name] = true
+			return nil
+		}
+		staged := txEntry(len(tx.Files))
+		var file installedFile
+		if h.Typeflag == tar.TypeSymlink {
+			if err := root.Symlink(h.Linkname, staged); err != nil {
+				return err
+			}
+			file = installedFile{Mode: uint32(os.ModeSymlink), Hash: fmt.Sprintf("%x", sha256.Sum256([]byte(h.Linkname)))}
+		} else {
+			f, err := root.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err != nil {
+				return err
+			}
+			hash := sha256.New()
+			_, copyErr := io.Copy(io.MultiWriter(f, hash), content)
+			if err := errors.Join(copyErr, f.Chmod(os.FileMode(h.Mode)), f.Sync(), f.Close()); err != nil {
+				return err
+			}
+			file = installedFile{Mode: uint32(h.Mode), Hash: fmt.Sprintf("%x", hash.Sum(nil))}
+		}
+		members[name] = file
+		tx.Files = append(tx.Files, name)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if expected == nil {
+		if filepath.Base(archive) != m.filename() {
+			return fmt.Errorf("package filename must be %q", m.filename())
+		}
+	} else if m.Name != expected.Name || m.Version != expected.Version || m.Release != expected.Release ||
+		m.Architecture != expected.Architecture || !slices.Equal(m.Depends, expected.Depends) ||
+		fmt.Sprintf("%x", hash.Sum(nil)) != expected.SHA256 {
+		return fmt.Errorf("package %q does not match the signed index", expected.Name)
+	}
+	if _, exists := db.Packages[m.Name]; exists {
+		return fmt.Errorf("%s is already installed (upgrades are pending)", m.Name)
+	}
+	for _, dep := range m.Depends {
+		if _, exists := db.Packages[dep]; !exists {
+			return fmt.Errorf("missing dependency %q (install it from the repository first)", dep)
+		}
+	}
+	for _, dir := range tx.Dirs {
+		if _, conflict := members[dir]; conflict {
+			return fmt.Errorf("%q conflicts with a planned directory", dir)
+		}
+	}
+	var parents []string
+	for dir := range dirs {
+		parents = append(parents, dir)
+	}
+	slices.Sort(parents)
+	missing := map[string]bool{}
+	for _, dir := range parents {
+		if missing[path.Dir(dir)] {
+			missing[dir] = true
+		} else if err := trustedDir(root, dir); errors.Is(err, os.ErrNotExist) {
+			missing[dir] = true
+		} else if err != nil {
+			return err
+		}
+		if missing[dir] && !slices.Contains(tx.Dirs, dir) {
+			tx.Dirs = append(tx.Dirs, dir)
+		}
+	}
+	slices.Sort(tx.Dirs)
+	for _, p := range db.Packages {
+		for name := range p.Files {
+			if _, conflict := members[name]; conflict || dirs[name] {
+				return fmt.Errorf("%q is owned by %s", name, p.Metadata.Name)
+			}
+		}
+	}
+	for _, name := range tx.Files {
+		if _, err := root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("existing file at %q", name)
+		}
+	}
+	db.Packages[m.Name] = installedPackage{Metadata: m, Files: members}
+	return nil
+}
+
+func planRemove(root *os.Root, db *database, tx *transaction, name string) error {
+	p, exists := db.Packages[name]
+	if !exists {
+		return fmt.Errorf("package %q is not installed", name)
+	}
+	switch name {
+	case "linux", "glibc", "systemd", "bash", "filesystem", "spk", "grub", "dracut":
+		return fmt.Errorf("cannot remove essential package %q", name)
+	}
+	for _, other := range db.Packages {
+		if slices.Contains(other.Metadata.Depends, name) {
+			return fmt.Errorf("%s depends on %s", other.Metadata.Name, name)
+		}
+	}
+	for name, file := range p.Files {
+		if !ownedPath(name) {
+			return fmt.Errorf("invalid owned path %q", name)
+		}
+		if err := trustedParents(root, name); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		info, err := root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("unsupported replacement at %q", name)
+		}
+		if strings.HasPrefix(name, "etc/") {
+			current, err := fingerprint(root, name, info.Mode())
+			if err != nil {
+				return err
+			}
+			if current != file {
+				continue
+			}
+		}
+		tx.Files = append(tx.Files, name)
+	}
+	slices.Sort(tx.Files)
+	delete(db.Packages, name)
+	return nil
+}
+
+func trustedParents(root *os.Root, name string) error {
+	parent := path.Dir(name)
+	if parent == "." {
+		return nil
+	}
+	var prefix string
+	for component := range strings.SplitSeq(parent, "/") {
+		prefix = path.Join(prefix, component)
+		if err := trustedDir(root, prefix); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func fingerprint(root *os.Root, name string, mode os.FileMode) (installedFile, error) {
+	if mode&os.ModeSymlink != 0 {
+		target, err := root.Readlink(name)
+		return installedFile{uint32(os.ModeSymlink), fmt.Sprintf("%x", sha256.Sum256([]byte(target)))}, err
+	}
+	f, err := root.OpenFile(name, syscall.O_NOFOLLOW|os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return installedFile{}, err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	_, err = io.Copy(hash, f)
+	return installedFile{uint32(mode.Perm()), fmt.Sprintf("%x", hash.Sum(nil))}, err
+}
+
+func txEntry(i int) string {
+	return fmt.Sprintf("%s/%d", txDir, i)
+}
+
+func commitTransaction(root *os.Root, db *database, tx transaction) error {
+	if tx.Generation == 0 {
+		return errors.New("installed database generation overflow")
+	}
+	db.Generation = tx.Generation
+	if err := writeState(root, txDir+"/next", db); err != nil {
+		return err
+	}
+	if err := writeState(root, txDir+"/plan", tx); err != nil {
+		return err
+	}
+	if err := root.Rename(txDir+"/plan", txDir+"/journal"); err != nil {
+		return err
+	}
+	for _, dir := range []string{txDir, stateDir, "var/lib"} {
+		if err := syncDir(root, dir); err != nil {
+			return err
+		}
+	}
+	for _, dir := range tx.Dirs {
+		if err := root.Mkdir(dir, 0755); err != nil {
+			return err
+		}
+		if err := syncDir(root, path.Dir(dir)); err != nil {
+			return err
+		}
+	}
+	for i, name := range tx.Files {
+		entry := txEntry(i)
+		if tx.Install {
+			if err := root.Link(entry, name); err != nil {
+				return err
+			}
+		} else {
+			if err := root.Link(name, entry); err != nil {
+				return err
+			}
+			if err := syncDir(root, txDir); err != nil {
+				return err
+			}
+			if err := root.Remove(name); err != nil {
+				return err
+			}
+		}
+		if err := syncDir(root, path.Dir(name)); err != nil {
+			return err
+		}
+	}
+	if err := root.Rename(txDir+"/next", dbPath); err != nil {
+		return err
+	}
+	return syncDir(root, stateDir)
+}
+
+func recoverTransaction(root *os.Root, generation uint64) error {
+	if err := trustedDir(root, txDir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	var tx transaction
+	err := readState(root, txDir+"/journal", &tx)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil && generation != tx.Generation {
+		if generation+1 != tx.Generation || tx.Generation == 0 {
+			return errors.New("transaction does not match installed database generation")
+		}
+		for i, name := range tx.Files {
+			if !ownedPath(name) {
+				return fmt.Errorf("invalid transaction path %q", name)
+			}
+			entry := txEntry(i)
+			staged, err := root.Lstat(entry)
+			if errors.Is(err, os.ErrNotExist) && !tx.Install {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := trustedParents(root, name); err != nil {
+				if tx.Install && errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			// A live entry must still be the same inode before recovery can remove it.
+			current, err := root.Lstat(name)
+			switch {
+			case tx.Install && errors.Is(err, os.ErrNotExist):
+				continue
+			case !tx.Install && errors.Is(err, os.ErrNotExist):
+				if err := root.Link(entry, name); err != nil {
+					return err
+				}
+			case err != nil:
+				return err
+			case !os.SameFile(staged, current):
+				return fmt.Errorf("conflicting file at %q during recovery", name)
+			case tx.Install:
+				if err := root.Remove(name); err != nil {
+					return err
+				}
+			}
+			if err := syncDir(root, path.Dir(name)); err != nil {
+				return err
+			}
+		}
+		for i := len(tx.Dirs) - 1; i >= 0; i-- {
+			dir := tx.Dirs[i]
+			if dir != "usr" && dir != "etc" && dir != "boot" && !ownedPath(dir) {
+				return fmt.Errorf("invalid transaction directory %q", dir)
+			}
+			if err := trustedParents(root, dir); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			if err := trustedDir(root, dir); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			if err := root.Remove(dir); err != nil {
+				return err
+			}
+			if err := syncDir(root, path.Dir(dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	if err := syncDir(root, stateDir); err != nil {
+		return err
+	}
+	// Remove the journal before the staged files so an interrupted cleanup is repeatable.
+	if err := root.Remove(txDir + "/journal"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := syncDir(root, txDir); err != nil {
+		return err
+	}
+	if err := root.RemoveAll(txDir); err != nil {
+		return err
+	}
+	return syncDir(root, stateDir)
+}
