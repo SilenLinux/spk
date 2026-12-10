@@ -1,13 +1,11 @@
 # spk
 
-The native package manager for Silen Linux 2.0, written in modern C++ with
-CMake.
+Silen's package manager. It's C++20 with CMake.
 
-> **Status: skeleton.** The CLI parses commands but package operations exit
-> with `not implemented` (exit code 3). No package can be built, installed, or
-> verified yet.
+Status: skeleton. The CLI parses commands, but package operations print
+`not implemented` and exit 3. Nothing can be built, installed or verified yet.
 
-See [SPEC.md](SPEC.md) for the draft package format and metadata.
+See [SPEC.md](SPEC.md) for the draft format.
 
 ## Build
 
@@ -18,7 +16,7 @@ ctest --test-dir build --output-on-failure
 ./build/spk help
 ```
 
-## Command interface
+## Commands
 
 ```bash
 spk get PACKAGE
@@ -37,7 +35,7 @@ spk build
 ```text
 spk/
 ├── src/          CLI entry point
-├── include/spk/  public headers
+├── include/spk/  headers
 ├── tests/        CLI smoke test
 ├── CMakeLists.txt
 └── SPEC.md
@@ -45,7 +43,5 @@ spk/
 
 ## Scope
 
-OpenCode created only the project skeleton and format draft. The real
-implementation — archive handling, metadata parsing, dependency resolution,
-install/remove/update transactions, repository sync, signatures, and locking —
-is Codex-owned.
+Codex owns the real implementation: archive handling, metadata, dependencies,
+installs, repo sync, signatures and locking.

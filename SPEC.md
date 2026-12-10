@@ -1,25 +1,23 @@
-# SPK Package Format — Draft 0
+# SPK package format
 
-Status: **draft, not implemented**. This document defines the proposed format
-for Silen Linux 2.0. It is not a compatibility promise and no package tooling
-is functional yet.
+Draft 0. Not implemented and not a compatibility promise.
 
-## Artifact naming
+## Name
 
 ```text
-<name>-<version>-<release>-<architecture>.spk
+name-version-release-architecture.spk
 ```
 
 Example: `hello-2.12.1-1-x86_64.spk`.
 
 - `name`: lowercase package name
 - `version`: upstream version
-- `release`: positive integer incremented for rebuilds of the same version
-- `architecture`: currently `x86_64`
+- `release`: integer, increases on rebuilds
+- `architecture`: `x86_64` for now
 
-## Container format
+## Archive
 
-`.spk` is a Zstandard-compressed tar archive:
+`.spk` is a zstd-compressed tar:
 
 ```text
 hello-2.12.1-1-x86_64.spk
@@ -31,30 +29,30 @@ hello-2.12.1-1-x86_64.spk
         └── share/...
 ```
 
-- `metadata.toml` describes the package.
-- `manifest.sha256` lists regular files under `root/`.
-- `root/` mirrors the target filesystem; absolute paths are represented
-  without the leading slash (for example `root/usr/bin/hello`).
-- Archive entries are created in a deterministic order and with normalized
-  ownership (`root:root`) and timestamps. Exact normalization is pending
-  implementation.
+`metadata.toml` describes the package. `manifest.sha256` lists regular files
+under `root/`. `root/` mirrors the filesystem, so `/usr/bin/hello` becomes
+`root/usr/bin/hello`.
+
+We want deterministic entries, `root:root` ownership and fixed timestamps. That
+part isn't implemented yet.
 
 ## metadata.toml
 
-Proposed fields:
+Required:
 
-| Field | Type | Required | Meaning |
-| --- | --- | --- | --- |
-| `name` | string | yes | Package name |
-| `version` | string | yes | Upstream version |
-| `release` | integer | yes | Package release number |
-| `architecture` | string | yes | `x86_64` |
-| `description` | string | yes | One-line summary |
-| `license` | string | yes | SPDX expression |
-| `upstream_url` | string | no | Upstream project URL |
-| `depends` | array of strings | no | Runtime dependencies |
-| `build_depends` | array of strings | no | Build-time dependencies |
-| `installed_size` | integer | yes | Installed size in bytes |
+- `name` (string)
+- `version` (string)
+- `release` (integer)
+- `architecture` (string)
+- `description` (string)
+- `license` (string)
+- `installed_size` (integer, bytes)
+
+Optional:
+
+- `upstream_url` (string)
+- `depends` (array of strings)
+- `build_depends` (array of strings)
 
 Example:
 
@@ -71,8 +69,7 @@ build_depends = ["gcc", "make"]
 installed_size = 65536
 ```
 
-Additional fields (`provides`, `conflicts`, `replaces`) are intentionally left
-for a later draft.
+`provides`, `conflicts` and `replaces` are left for a later draft.
 
 ## manifest.sha256
 
@@ -88,42 +85,41 @@ Example:
 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08  usr/bin/hello
 ```
 
-Symlink and directory handling is still open. Package verification must fail
-closed on missing, extra, or mismatched files.
+Symlink and directory handling is still open. Verification must fail closed if
+a file is missing, extra or different.
 
-## Installed filesystem locations
+## Paths
 
 ```text
-/etc/spk/              configuration
-/etc/spk/repos.d/      repository definitions
-/var/lib/spk/          installed package database and state
-/var/cache/spk/        downloaded package cache
-/var/log/spk/          operation logs
+/etc/spk/              config
+/etc/spk/repos.d/      repo definitions
+/var/lib/spk/          installed state
+/var/cache/spk/        package cache
+/var/log/spk/          logs
 ```
 
-## Command interface
+## Commands
 
 ```bash
-spk get PACKAGE     # install a package
-spk rm PACKAGE      # remove an installed package
-spk ls              # list installed packages
-spk ls -a           # include all versions/entries as defined later
-spk search PACKAGE  # search repository indexes
-spk info PACKAGE    # show package metadata
-spk sync            # refresh repository indexes
+spk get PACKAGE     # install
+spk rm PACKAGE      # remove
+spk ls              # list installed
+spk ls -a           # list all entries
+spk search PACKAGE  # search repos
+spk info PACKAGE    # show metadata
+spk sync            # refresh repo indexes
 spk update          # upgrade installed packages
-spk build           # build the recipe in the current directory
+spk build           # build the recipe in this dir
 ```
 
-The current skeleton accepts these commands but returns exit code 3 with
-`not implemented` for all package operations. It does not fake success.
+The skeleton accepts these commands but returns exit code 3 with `not
+implemented` for package operations. It doesn't fake success.
 
-## Security and transactions (planned)
+## Security and transactions
 
-- Package and repository signature verification must fail closed.
-- No signatures or keys are generated or published until the real pipeline
-  exists.
-- Install/remove/update must be transactional and recoverable.
-- Repository indexes will be distributed separately from package archives.
+- Package and repo signatures must fail closed.
+- No keys or signatures are generated until the real pipeline exists.
+- Install, remove and update must be transactional and recoverable.
+- Repo indexes ship separately from package archives.
 
-These items are Codex-owned work.
+Codex owns this work.

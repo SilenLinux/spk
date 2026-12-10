@@ -11,7 +11,7 @@ constexpr int kExitUsage = 2;
 constexpr int kExitPending = 3;
 
 void print_usage(std::ostream& out) {
-    out << "spk " << spk::kVersion << " — Silen package manager (skeleton)\n"
+    out << "spk " << spk::kVersion << " - Silen package manager (skeleton)\n"
         << "\n"
         << "Usage:\n"
         << "  spk get PACKAGE\n"
@@ -64,7 +64,7 @@ int command_ls(const std::vector<std::string>& args) {
     return usage_error("'ls' accepts only the optional -a flag");
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
