@@ -1,19 +1,23 @@
 # spk
 
-Silen's package manager. It's C++20 with CMake.
+Silen's package manager. It's written in Go and uses the standard library where
+practical.
 
-Status: skeleton. The CLI parses commands, but package operations print
+Status: CLI skeleton. The commands parse, but package operations print
 `not implemented` and exit 3. Nothing can be built, installed or verified yet.
 
-See [SPEC.md](SPEC.md) for the draft format.
+The old C++/CMake skeleton was removed when SPK moved to Go. It remains in Git
+history.
+
+See [SPEC.md](SPEC.md) for the package and repository index format.
 
 ## Build
 
 ```bash
-cmake -S . -B build -G Ninja
-cmake --build build
-ctest --test-dir build --output-on-failure
-./build/spk help
+mkdir -p out
+go build -o out/spk .
+./out/spk help
+go vet ./...
 ```
 
 ## Commands
@@ -34,14 +38,15 @@ spk build
 
 ```text
 spk/
-├── src/          CLI entry point
-├── include/spk/  headers
-├── tests/        CLI smoke test
-├── CMakeLists.txt
-└── SPEC.md
+├── main.go       command line entry point
+├── go.mod
+├── SPEC.md
+├── README.md
+└── AGENTS.md
 ```
 
 ## Scope
 
-Codex owns the real implementation: archive handling, metadata, dependencies,
-installs, repo sync, signatures and locking.
+Codex owns the real implementation: `.spk` archives, metadata, dependencies,
+installs, one rolling repository, index parsing, sync, source builds and
+signatures. Keep it small and don't add frameworks.

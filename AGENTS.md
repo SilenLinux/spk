@@ -12,9 +12,11 @@ Keep spk simple and natural.
 
 ## Code
 
-- C++20 and CMake. Keep files small and the structure predictable.
-- Avoid unnecessary abstraction. Use clear names.
+- Go, standard library first. Keep the structure flat and predictable.
+- Avoid unnecessary interfaces, packages, abstractions and dependencies.
 - Don't add files that aren't needed.
 - Package operations must return `not implemented` until they really work. Don't touch the system early.
 - Tests should check behavior, not internals.
-- Never fake package, signature or install success.
+- Never fake package, signature, index or install success.
+- Never source or `eval` a repository index. Parse it as literal data.
+- There is one official rolling repository. Don't add stable or testing channels.

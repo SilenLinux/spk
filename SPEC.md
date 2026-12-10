@@ -1,8 +1,11 @@
-# SPK package format
+# SPK package and repository format
 
 Draft 0. Not implemented and not a compatibility promise.
 
-## Name
+SPK supports binary packages and source builds. Source builds use Bash
+SPKBUILD recipes. All packages go into one official rolling repository.
+
+## Package name
 
 ```text
 name-version-release-architecture.spk
@@ -15,7 +18,7 @@ Example: `hello-2.12.1-1-x86_64.spk`.
 - `release`: integer, increases on rebuilds
 - `architecture`: `x86_64` for now
 
-## Archive
+## Package archive
 
 `.spk` is a zstd-compressed tar:
 
@@ -69,14 +72,12 @@ build_depends = ["gcc", "make"]
 installed_size = 65536
 ```
 
-`provides`, `conflicts` and `replaces` are left for a later draft.
-
 ## manifest.sha256
 
 One line per regular file under `root/`:
 
 ```text
-<64-lowercase-hex-sha256><space><space><path-relative-to-root/>
+<64-lowercase-hex-sha256><space><space><path-relative-to-root>
 ```
 
 Example:
@@ -87,6 +88,55 @@ Example:
 
 Symlink and directory handling is still open. Verification must fail closed if
 a file is missing, extra or different.
+
+## Source packages
+
+A source build starts from a Bash SPKBUILD recipe. It builds and packages a
+binary `.spk` file. Source recipes live in the packages repo and follow its
+`docs/SPKBUILD.md`.
+
+## Repository index
+
+The repository index is a plain text file named `index.txt`. Each record has
+exactly eight lines in this order:
+
+```bash
+name="hello"
+version="2.12.1"
+release="1"
+arch="x86_64"
+depends="glibc"
+filename="hello-2.12.1-1-x86_64.spk"
+sha256="8d99142afd92576f30b0cd7cb42a8dc6809998bc5d607d88761f512e26c7db20"
+url="https://github.com/SilenLinux/packages/releases/download/..."
+```
+
+A blank line separates records. The file has no comments.
+
+Rules:
+
+- Keys are fixed, unique and in the order shown above.
+- Every line is exactly `key="value"` followed by a newline.
+- Values are literal text. There are no escapes, variable expansions, command
+  substitutions or shell expressions.
+- Values cannot contain a double quote, backslash, control character or
+  newline.
+- `depends` is a space-separated list of package names. It may be empty.
+- `release` is a decimal integer.
+- `arch` is `x86_64`.
+- `sha256` is 64 lowercase hex characters.
+- `filename` is a basename, not a path.
+- `url` is an absolute URL.
+
+The index generator is a Bash script that writes literal values with `printf`.
+SPK parses the index as data. It must never source the file, run it through
+`eval`, or pass values to a shell.
+
+The parser must reject malformed lines, unknown or duplicate keys, missing keys
+and the wrong key order. A failed check stops the operation.
+
+Index signing is planned as `index.txt.sig`. Until signing and verification
+exist, don't treat an index as trusted.
 
 ## Paths
 
@@ -105,9 +155,9 @@ spk get PACKAGE     # install
 spk rm PACKAGE      # remove
 spk ls              # list installed
 spk ls -a           # list all entries
-spk search PACKAGE  # search repos
+spk search PACKAGE  # search the rolling repo
 spk info PACKAGE    # show metadata
-spk sync            # refresh repo indexes
+spk sync            # fetch and verify the repo index
 spk update          # upgrade installed packages
 spk build           # build the recipe in this dir
 ```
@@ -117,9 +167,11 @@ implemented` for package operations. It doesn't fake success.
 
 ## Security and transactions
 
-- Package and repo signatures must fail closed.
+- Package and repository signatures must fail closed.
 - No keys or signatures are generated until the real pipeline exists.
 - Install, remove and update must be transactional and recoverable.
-- Repo indexes ship separately from package archives.
+- Package files and indexes are untrusted input. Validate paths and hashes.
+- One rolling repository is official. There are no public testing or stable
+  channels.
 
 Codex owns this work.
