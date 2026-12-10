@@ -49,6 +49,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	var err error
 	switch command {
 	case "--root":
+		if len(args) > 0 && args[0] == "" {
+			return usage("--root requires an absolute directory path")
+		}
 		if len(args) == 2 && args[1] == "ls" {
 			err = targetCommand(args[0], args[1], "", stdout)
 		} else if len(args) == 3 && (args[1] == "get" || args[1] == "rm") {
@@ -79,18 +82,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 		case "verify":
 			err = verifyFile(args[0], stdout)
 		case "get", "rm":
-			err = fmt.Errorf("%s requires --root and an isolated Silen root", command)
+			err = targetCommand("", command, args[0], stdout)
 		default:
 			err = queryRepository(command, args[0], stdout)
 		}
 	case "ls":
-		if len(args) == 0 {
-			return pending()
-		}
-		if len(args) != 1 || args[0] != "-a" {
+		switch {
+		case len(args) == 0:
+			err = targetCommand("", command, "", stdout)
+		case len(args) == 1 && args[0] == "-a":
+			err = queryRepository(command, "", stdout)
+		default:
 			return usage("ls accepts only the optional -a flag")
 		}
-		err = queryRepository(command, "", stdout)
 	case "sync", "update", "build":
 		if len(args) != 0 {
 			return usage(command + " takes no arguments")

@@ -191,20 +191,58 @@ func readBoundedFile(name string, limit int64) ([]byte, error) {
 	return readLimited(f, limit)
 }
 
-func localRepository() (repository, []byte, string, error) {
+func localRepository(native bool) (repository, []byte, string, error) {
 	var repo repository
-	config, err := os.UserConfigDir()
-	if err != nil {
-		return repo, nil, "", err
-	}
-	cache, err := os.UserCacheDir()
-	if err != nil {
-		return repo, nil, "", err
-	}
-	name := filepath.Join(config, "spk", "repository.toml")
-	raw, err := readBoundedFile(name, maxMetadata)
-	if err != nil {
-		return repo, nil, "", fmt.Errorf("repository configuration: %w", err)
+	var cache string
+	var raw []byte
+	if native {
+		cache = "/var/cache/spk"
+		root, rootErr := openNativeTarget()
+		if rootErr != nil {
+			return repo, nil, "", rootErr
+		}
+		defer root.Close()
+		if err := trustedDir(root, "var/cache"); err != nil {
+			return repo, nil, "", err
+		}
+		if err := root.Mkdir("var/cache/spk", 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return repo, nil, "", err
+		}
+		if err := trustedDir(root, "var/cache/spk"); err != nil {
+			return repo, nil, "", err
+		}
+		f, err := root.OpenFile("etc/spk/repository.toml", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return repo, nil, "", err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return repo, nil, "", err
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 ||
+			info.Sys().(*syscall.Stat_t).Uid != 0 {
+			return repo, nil, "", errors.New("unsafe system repository configuration")
+		}
+		raw, err = readLimited(f, maxMetadata)
+		if err != nil {
+			return repo, nil, "", err
+		}
+	} else {
+		config, err := os.UserConfigDir()
+		if err != nil {
+			return repo, nil, "", err
+		}
+		dir, err := os.UserCacheDir()
+		if err != nil {
+			return repo, nil, "", err
+		}
+		name := filepath.Join(config, "spk", "repository.toml")
+		cache = filepath.Join(dir, "spk")
+		raw, err = readBoundedFile(name, maxMetadata)
+		if err != nil {
+			return repo, nil, "", fmt.Errorf("repository configuration: %w", err)
+		}
 	}
 	if err := toml.NewDecoder(bytes.NewReader(raw)).DisallowUnknownFields().Decode(&repo); err != nil {
 		return repo, nil, "", err
@@ -213,7 +251,7 @@ func localRepository() (repository, []byte, string, error) {
 	if err != nil || len(key) != ed25519.PublicKeySize || !httpsURL(repo.URL) {
 		return repo, nil, "", errors.New("repository needs an HTTPS url and a hex Ed25519 public_key")
 	}
-	return repo, key, filepath.Join(cache, "spk", "index.signed"), nil
+	return repo, key, filepath.Join(cache, "index.signed"), nil
 }
 
 func repositoryClient(timeout time.Duration) *http.Client {
@@ -292,7 +330,12 @@ func cacheIndex(name string, key, raw []byte) error {
 }
 
 func queryRepository(command, term string, stdout io.Writer) error {
-	repo, key, name, err := localRepository()
+	native := false
+	if root, err := openNativeTarget(); err == nil {
+		native = true
+		root.Close()
+	}
+	repo, key, name, err := localRepository(native)
 	if err != nil {
 		return err
 	}
@@ -341,14 +384,14 @@ func queryRepository(command, term string, stdout io.Writer) error {
 	return nil
 }
 
-func installFromRepository(root *os.Root, db *database, tx *transaction, name string) error {
+func installFromRepository(root *os.Root, db *database, tx *transaction, name string, native bool) error {
 	if !packageName.MatchString(name) {
 		return fmt.Errorf("invalid package name %q", name)
 	}
 	if _, exists := db.Packages[name]; exists {
 		return fmt.Errorf("%s is already installed (upgrades are pending)", name)
 	}
-	_, key, cache, err := localRepository()
+	_, key, cache, err := localRepository(native)
 	if err != nil {
 		return err
 	}

@@ -184,9 +184,10 @@ to SPK while a transaction is running.
 
 Install refuses existing unowned files. Removal preserves edited files
 under `etc/` and leaves shared directories in place. It refuses to remove
-required and essential packages. A later phase will add live-root operations
-and upgrades. Standalone queries and cache use the user's XDG config and
-cache directories. System-wide repository configuration and expanded filesystem metadata are
-pending. To package a staged tree, run
+required and essential packages. Live `get`, `rm` and installed listing require root on a system with a trusted
+SPK marker and independent Silen release metadata. There, SPK uses
+`/etc/spk/repository.toml` and `/var/cache/spk`. Standalone queries and cache
+use the user's XDG config and cache directories. Upgrades and expanded
+filesystem metadata are pending. To package a staged tree, run
 `spk pack METADATA.toml ROOT`. It generates the regular file manifest,
 calculates installed size and validates the resulting archive.

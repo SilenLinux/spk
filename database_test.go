@@ -169,3 +169,33 @@ func TestInterruptedTransactions(t *testing.T) {
 		})
 	}
 }
+
+func TestIndependentRelease(t *testing.T) {
+	dir := testRoot(t)
+	if err := os.MkdirAll(filepath.Join(dir, "usr/lib"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	root, err := openTarget(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, tc := range []struct {
+		release string
+		valid   bool
+	}{
+		{"NAME=\"Silen Linux\"\nID=silen\n", true},
+		{"ID=\"silen\"\n", true},
+		{"ID=silen\nID_LIKE=fedora\n", false},
+		{"ID=fedora\n", false},
+		{"ID=silen\nID=silen\n", false},
+		{"NAME=\"Silen Linux\"\n", false},
+	} {
+		if err := root.WriteFile("usr/lib/os-release", []byte(tc.release), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := independentRelease(root); (err == nil) != tc.valid {
+			t.Errorf("%q: %v", tc.release, err)
+		}
+	}
+}

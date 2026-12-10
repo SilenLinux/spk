@@ -83,6 +83,10 @@ func openTarget(name string) (*os.Root, error) {
 			return nil, errors.New("SPK currently requires a disposable root directory without mount points")
 		}
 	}
+	return openMarkedRoot(name)
+}
+
+func openMarkedRoot(name string) (*os.Root, error) {
 	root, err := os.OpenRoot(name)
 	if err != nil {
 		return nil, err
@@ -104,6 +108,61 @@ func openTarget(name string) (*os.Root, error) {
 	if err != nil || string(data) != "silen-independent1\n" {
 		root.Close()
 		return nil, errors.New("invalid Silen root marker")
+	}
+	return root, nil
+}
+
+func independentRelease(root *os.Root) error {
+	if err := trustedParents(root, "usr/lib/os-release"); err != nil {
+		return err
+	}
+	info, err := root.Lstat("usr/lib/os-release")
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 ||
+		info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return errors.New("unsafe usr/lib/os-release")
+	}
+	f, err := root.OpenFile("usr/lib/os-release", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	raw, err := readLimited(f, maxMetadata)
+	if err != nil {
+		return err
+	}
+	silen := false
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "ID_LIKE=") {
+			return errors.New("usr/lib/os-release has an ID_LIKE entry")
+		}
+		if value, ok := strings.CutPrefix(line, "ID="); ok {
+			if silen || (value != "silen" && value != "\"silen\"") {
+				return errors.New("usr/lib/os-release has an invalid ID")
+			}
+			silen = true
+		}
+	}
+	if !silen {
+		return errors.New("usr/lib/os-release does not identify Silen")
+	}
+	return nil
+}
+
+func openNativeTarget() (*os.Root, error) {
+	if os.Geteuid() != 0 {
+		return nil, errors.New("live package changes and installed state require root on independent Silen")
+	}
+	root, err := openMarkedRoot("/")
+	if err != nil {
+		return nil, fmt.Errorf("live root is not configured for SPK: %w", err)
+	}
+	if err := independentRelease(root); err != nil {
+		root.Close()
+		return nil, fmt.Errorf("live root must be independent Silen: %w", err)
 	}
 	return root, nil
 }
@@ -160,7 +219,14 @@ func ownedPath(name string) bool {
 }
 
 func targetCommand(target, command, argument string, stdout io.Writer) error {
-	root, err := openTarget(target)
+	var root *os.Root
+	var err error
+	native := target == ""
+	if native {
+		root, err = openNativeTarget()
+	} else {
+		root, err = openTarget(target)
+	}
 	if err != nil {
 		return err
 	}
@@ -221,7 +287,7 @@ func targetCommand(target, command, argument string, stdout io.Writer) error {
 		if strings.Contains(argument, "/") {
 			operationErr = planInstall(root, &db, &tx, argument, nil)
 		} else {
-			operationErr = installFromRepository(root, &db, &tx, argument)
+			operationErr = installFromRepository(root, &db, &tx, argument, native)
 		}
 	} else {
 		operationErr = planRemove(root, &db, &tx, argument)
