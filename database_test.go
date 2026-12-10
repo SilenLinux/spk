@@ -194,7 +194,7 @@ func TestIndependentRelease(t *testing.T) {
 		if err := root.WriteFile("usr/lib/os-release", []byte(tc.release), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if err := independentRelease(root); (err == nil) != tc.valid {
+		if err := independentRelease(root, uint32(os.Geteuid())); (err == nil) != tc.valid {
 			t.Errorf("%q: %v", tc.release, err)
 		}
 	}

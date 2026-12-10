@@ -198,6 +198,7 @@ func localRepository(native bool) (repository, []byte, string, error) {
 	var repo repository
 	var cache string
 	var raw []byte
+	var err error
 	if native {
 		cache = "/var/cache/spk"
 		root, rootErr := openNativeTarget()
@@ -214,20 +215,7 @@ func localRepository(native bool) (repository, []byte, string, error) {
 		if err := trustedDir(root, "var/cache/spk"); err != nil {
 			return repo, nil, "", err
 		}
-		f, err := root.OpenFile("etc/spk/repository.toml", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			return repo, nil, "", err
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil {
-			return repo, nil, "", err
-		}
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 ||
-			info.Sys().(*syscall.Stat_t).Uid != 0 {
-			return repo, nil, "", errors.New("unsafe system repository configuration")
-		}
-		raw, err = readLimited(f, maxMetadata)
+		raw, err = readSystemRepository(root)
 		if err != nil {
 			return repo, nil, "", err
 		}
@@ -243,6 +231,12 @@ func localRepository(native bool) (repository, []byte, string, error) {
 		name := filepath.Join(config, "spk", "repository.toml")
 		cache = filepath.Join(dir, "spk")
 		raw, err = readBoundedFile(name, maxMetadata)
+		if errors.Is(err, os.ErrNotExist) {
+			if root, rootErr := openIndependentRoot(); rootErr == nil {
+				defer root.Close()
+				raw, err = readSystemRepository(root)
+			}
+		}
 		if err != nil {
 			return repo, nil, "", fmt.Errorf("repository configuration: %w", err)
 		}
@@ -255,6 +249,22 @@ func localRepository(native bool) (repository, []byte, string, error) {
 		return repo, nil, "", errors.New("repository needs an HTTPS url and a hex Ed25519 public_key")
 	}
 	return repo, key, filepath.Join(cache, "index.signed"), nil
+}
+
+func readSystemRepository(root *os.Root) ([]byte, error) {
+	f, err := root.OpenFile("etc/spk/repository.toml", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
+		return nil, errors.New("unsafe system repository configuration")
+	}
+	return readLimited(f, maxMetadata)
 }
 
 func repositoryClient(timeout time.Duration) *http.Client {

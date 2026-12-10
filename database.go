@@ -45,12 +45,16 @@ type transaction struct {
 }
 
 func trustedDir(root *os.Root, name string) error {
+	return trustedDirOwned(root, name, uint32(os.Geteuid()))
+}
+
+func trustedDirOwned(root *os.Root, name string, owner uint32) error {
 	info, err := root.Lstat(name)
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode().Perm()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
-		return fmt.Errorf("%q must be a directory owned by the current user without group or public write access", name)
+	if !info.IsDir() || info.Mode().Perm()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != owner {
+		return fmt.Errorf("%q must be a directory owned by UID %d without group or public write access", name, owner)
 	}
 	return nil
 }
@@ -83,24 +87,24 @@ func openTarget(name string) (*os.Root, error) {
 			return nil, errors.New("SPK currently requires a disposable root directory without mount points")
 		}
 	}
-	return openMarkedRoot(name)
+	return openMarkedRoot(name, uint32(os.Geteuid()))
 }
 
-func openMarkedRoot(name string) (*os.Root, error) {
+func openMarkedRoot(name string, owner uint32) (*os.Root, error) {
 	root, err := os.OpenRoot(name)
 	if err != nil {
 		return nil, err
 	}
 	dirs := []string{".", "etc", "etc/spk", "var", "var/lib"}
 	for _, dir := range dirs {
-		if err := trustedDir(root, dir); err != nil {
+		if err := trustedDirOwned(root, dir, owner); err != nil {
 			root.Close()
 			return nil, err
 		}
 	}
 	marker, err := root.Lstat("etc/spk/root")
 	if err != nil || !marker.Mode().IsRegular() || marker.Size() != 19 ||
-		marker.Mode().Perm()&0022 != 0 || marker.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		marker.Mode().Perm()&0022 != 0 || marker.Sys().(*syscall.Stat_t).Uid != owner {
 		root.Close()
 		return nil, errors.New("missing or unsafe etc/spk/root marker")
 	}
@@ -112,16 +116,18 @@ func openMarkedRoot(name string) (*os.Root, error) {
 	return root, nil
 }
 
-func independentRelease(root *os.Root) error {
-	if err := trustedParents(root, "usr/lib/os-release"); err != nil {
-		return err
+func independentRelease(root *os.Root, owner uint32) error {
+	for _, dir := range []string{"usr", "usr/lib"} {
+		if err := trustedDirOwned(root, dir, owner); err != nil {
+			return err
+		}
 	}
 	info, err := root.Lstat("usr/lib/os-release")
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 ||
-		info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		info.Sys().(*syscall.Stat_t).Uid != owner {
 		return errors.New("unsafe usr/lib/os-release")
 	}
 	f, err := root.OpenFile("usr/lib/os-release", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -156,11 +162,15 @@ func openNativeTarget() (*os.Root, error) {
 	if os.Geteuid() != 0 {
 		return nil, errors.New("live package changes and installed state require root on independent Silen")
 	}
-	root, err := openMarkedRoot("/")
+	return openIndependentRoot()
+}
+
+func openIndependentRoot() (*os.Root, error) {
+	root, err := openMarkedRoot("/", 0)
 	if err != nil {
 		return nil, fmt.Errorf("live root is not configured for SPK: %w", err)
 	}
-	if err := independentRelease(root); err != nil {
+	if err := independentRelease(root, 0); err != nil {
 		root.Close()
 		return nil, fmt.Errorf("live root must be independent Silen: %w", err)
 	}
