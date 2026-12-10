@@ -1,0 +1,9 @@
+/build/
+/build-*/
+/cmake-build-*/
+/compile_commands.json
+*.o
+*.a
+*.so
+.cache/
+out/
