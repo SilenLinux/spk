@@ -3,7 +3,10 @@
 /out/
 *.test
 
-*HANDOFF*.md
-STATUS.md
+*[Hh][Aa][Nn][Dd][Oo][Ff][Ff]*.md
+[Ss][Tt][Aa][Tt][Uu][Ss].md
+[Cc][Oo][Dd][Ee][Xx]_*.md
+[Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee]_*.md
+[Aa][Gg][Ee][Nn][Tt]_[Pp][Rr][Oo][Gg][Rr][Ee][Ss][Ss].md
 
 spk-build-*.log
