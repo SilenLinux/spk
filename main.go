@@ -23,6 +23,7 @@ Usage:
   spk build
   spk verify FILE.spk
   spk pack METADATA.toml ROOT
+  spk index SERIAL ASSET_URL KEY.pem FILE.spk ...
   spk --root /path/to/silen get ./FILE.spk
   spk --root /path/to/silen rm PACKAGE
   spk --root /path/to/silen ls
@@ -74,6 +75,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return usage("pack expects a metadata file and a staging root")
 		}
 		err = packCommand(args[0], args[1], stdout)
+	case "index":
+		if len(args) < 4 {
+			return usage("index expects a serial, HTTPS asset directory, signing key and package archives")
+		}
+		err = writeIndex(args[0], args[1], args[2], args[3:], stdout)
 	case "verify", "search", "info", "get", "rm":
 		if len(args) != 1 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 			return usage(command + " expects one argument")

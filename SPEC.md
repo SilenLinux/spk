@@ -135,7 +135,7 @@ Rules:
 - `url` is an absolute HTTPS URL without user info or fragments.
 
 SPK parses the index as data. It never evaluates the file or passes its values
-to a shell. The Bash generator is pending.
+to a shell.
 
 The parser must reject malformed lines, unknown or duplicate keys, missing keys
 and the wrong key order. A failed check stops the operation.
@@ -153,7 +153,20 @@ SPK uses the configured public key and verifies the signature before parsing
 the records. It saves the complete verified file with an atomic rename and
 rejects lower serials and changes at a cached serial. This state only applies
 while the cache is present. Fresh clients depend on the trusted HTTPS
-publisher for freshness. There is no automated publisher or key rotation yet.
+publisher for freshness. Key rotation is still pending.
+
+Upload the verified binaries from the Silen build first. On the signing
+machine, provide the private Ed25519 key as a PKCS#8 PEM file. Keep that
+file outside Git and the recipe containers.
+
+```bash
+spk index "$serial" "$asset_directory_url" "$signing_key_file" ./*.spk > index.signed.new
+```
+
+Pass the complete set of archives for the index. The command checks each
+local archive, then downloads and hashes the matching HTTPS release asset.
+It writes the signed index only after every asset has been verified. Upload
+the finished index to the repository URL after the command succeeds.
 
 ### Versions
 

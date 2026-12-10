@@ -23,7 +23,10 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-const maxIndex = 16 << 20
+const (
+	maxIndex    = 16 << 20
+	maxDownload = 68 << 30
+)
 
 type repository struct {
 	URL       string `toml:"url"`
@@ -456,7 +459,6 @@ func resolve(records []record, installed map[string]installedPackage, name strin
 }
 
 func cachePackage(dir string, r record) (string, error) {
-	const maxDownload = 68 << 30
 	name := filepath.Join(dir, r.SHA256+".spk")
 	if _, err := os.Lstat(name); err == nil {
 		return name, nil
@@ -466,30 +468,37 @@ func cachePackage(dir string, r record) (string, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
 	}
-	response, err := repositoryClient(30 * time.Minute).Get(r.URL)
-	if err != nil {
-		return "", err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("package HTTP status %d", response.StatusCode)
-	}
-	if response.ContentLength > maxDownload {
-		return "", errors.New("package download exceeds size limit")
-	}
 	tmp, err := os.CreateTemp(dir, ".package-")
 	if err != nil {
 		return "", err
 	}
 	defer os.Remove(tmp.Name())
-	hash := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(response.Body, maxDownload+1))
-	err = errors.Join(copyErr, tmp.Sync(), tmp.Close())
+	err = errors.Join(downloadPackage(r, tmp), tmp.Sync(), tmp.Close())
 	if err != nil {
 		return "", err
 	}
-	if n > maxDownload || fmt.Sprintf("%x", hash.Sum(nil)) != r.SHA256 {
-		return "", errors.New("package download does not match the signed SHA-256")
-	}
 	return name, os.Rename(tmp.Name(), name)
+}
+
+func downloadPackage(r record, output io.Writer) error {
+	response, err := repositoryClient(30 * time.Minute).Get(r.URL)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("package HTTP status %d", response.StatusCode)
+	}
+	if response.ContentLength > maxDownload {
+		return errors.New("package download exceeds size limit")
+	}
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(output, hash), io.LimitReader(response.Body, maxDownload+1))
+	if err != nil {
+		return err
+	}
+	if n > maxDownload || fmt.Sprintf("%x", hash.Sum(nil)) != r.SHA256 {
+		return errors.New("package download does not match the signed SHA-256")
+	}
+	return nil
 }

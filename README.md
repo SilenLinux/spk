@@ -33,7 +33,7 @@ resolves and installs dependencies too.
 On independent Silen, the system's SPK marker and release metadata let root
 run `spk get`, `spk rm` and `spk ls` directly. System repository config
 lives at `/etc/spk/repository.toml`. Live-system upgrades are in development.
-See [SPEC.md](SPEC.md) for the formats.
+See [SPEC.md](SPEC.md) for the formats and signing workflow.
 
 Use `spk pack METADATA.toml ROOT` to package an already staged filesystem.
 See the metadata fields in [SPEC.md](SPEC.md). SPK calculates the installed

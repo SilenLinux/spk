@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -185,4 +188,64 @@ func TestRepositoryInstall(t *testing.T) {
 	check(0, "", "--root", root, "rm", "base")
 	server.Close()
 	check(0, "", "--root", root, "get", "hello")
+}
+
+func TestIndexRequiresMatchingPublishedAssets(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "index-test-key.pem")
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: encoded}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file := localPackage(t, "hello", "", testEntry{"root/usr/bin/hello", tar.TypeReg, "hello"})
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mode atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rolling/"+filepath.Base(file) || mode.Load() == 1 {
+			http.NotFound(w, r)
+			return
+		}
+		if mode.Load() == 2 {
+			_, _ = w.Write([]byte("wrong archive"))
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	transport := http.DefaultTransport
+	http.DefaultTransport = server.Client().Transport
+	defer func() { http.DefaultTransport = transport }()
+
+	args := []string{"index", "5", server.URL + "/rolling", keyFile, file}
+	var out, diag bytes.Buffer
+	if status := run(args, &out, &diag); status != 0 {
+		t.Fatalf("index exit %d: %s", status, &diag)
+	}
+	idx, err := verifyIndex(out.Bytes(), pub)
+	if err != nil || idx.Serial != 5 || len(idx.Records) != 1 {
+		t.Fatalf("index = %#v, error = %v", idx, err)
+	}
+	r := idx.Records[0]
+	if r.URL != server.URL+"/rolling/"+filepath.Base(file) || r.SHA256 != fmt.Sprintf("%x", sha256.Sum256(data)) {
+		t.Fatalf("unexpected index record %#v", r)
+	}
+
+	for i, want := range []string{"HTTP status 404", "does not match the signed SHA-256"} {
+		mode.Store(int32(i + 1))
+		out.Reset()
+		diag.Reset()
+		if status := run(args, &out, &diag); status != 1 || out.Len() != 0 || !strings.Contains(diag.String(), want) {
+			t.Fatalf("index exit %d, stdout %q, stderr %q", status, &out, &diag)
+		}
+	}
 }
