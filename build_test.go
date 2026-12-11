@@ -78,6 +78,8 @@ local_source=src
 build() {
     test "$(id -u)" -ne 0
     cp "$srcdir/hello" "$builddir/hello"
+    chmod 755 "$builddir/hello"
+    test "$("$builddir/hello")" = hello
 }
 package() {
     install -Dm755 "$builddir/hello" "$pkgdir/usr/bin/hello"

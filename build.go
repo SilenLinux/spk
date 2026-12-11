@@ -221,7 +221,7 @@ func runRecipe(directory, image string, official bool) (string, error) {
 	if strings.ContainsAny(work, ":\n") {
 		return "", errors.New("temporary path cannot contain colons or newlines")
 	}
-	for _, dir := range []string{"stage", "result"} {
+	for _, dir := range []string{"work", "stage", "result"} {
 		if err := os.Mkdir(filepath.Join(work, dir), 0700); err != nil {
 			return "", err
 		}
@@ -236,7 +236,8 @@ func runRecipe(directory, image string, official bool) (string, error) {
 		"--userns=keep-id", "--user", fmt.Sprintf("%d:%d", os.Geteuid(), os.Getegid()),
 		"--security-opt=no-new-privileges", "--security-opt=label=disable",
 		"--cap-drop=ALL", "--http-proxy=false", "--read-only", "--image-volume=ignore",
-		"--tmpfs", "/work:rw,exec,nosuid,nodev,mode=1777", "--workdir=/work", "--env=HOME=/work",
+		"--workdir=/work", "--env=HOME=/work",
+		"-v", filepath.Join(work, "work")+":/work:rw,exec,nosuid,nodev",
 		"-v", filepath.Join(work, "SPKBUILD")+":/inputs/SPKBUILD:ro",
 		"-v", filepath.Join(work, "stage")+":/stage:rw",
 		"-v", filepath.Join(work, "result")+":/result:rw")
