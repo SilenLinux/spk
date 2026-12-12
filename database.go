@@ -486,7 +486,7 @@ func planRemove(ctx context.Context, root *os.Root, db *database, tx *transactio
 		return fmt.Errorf("package %q is not installed", name)
 	}
 	switch name {
-	case "linux", "glibc", "systemd", "bash", "filesystem", "spk", "grub", "dracut":
+	case "linux", "glibc", "systemd", "bash", "filesystem", "silen-base-files", "spk", "grub", "dracut":
 		return fmt.Errorf("cannot remove essential package %q", name)
 	}
 	for _, other := range db.Packages {

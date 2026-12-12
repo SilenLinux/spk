@@ -106,6 +106,9 @@ func TestLocalPackageLifecycle(t *testing.T) {
 	check(0, "", "get", localPackage(t, "glibc", "",
 		testEntry{"root/usr/lib/glibc", tar.TypeReg, "test fixture"}))
 	check(1, "essential", "rm", "glibc")
+	check(0, "", "get", localPackage(t, "silen-base-files", "",
+		testEntry{"root/etc/passwd", tar.TypeReg, "test fixture"}))
+	check(1, "essential", "rm", "silen-base-files")
 }
 
 func TestTargetSafety(t *testing.T) {
