@@ -23,7 +23,7 @@ Usage:
   spk build
   spk verify FILE.spk
   spk pack METADATA.toml ROOT
-  spk index SERIAL ASSET_URL KEY.pem FILE.spk ...
+  spk index SERIAL ASSET_URL KEY.pem [--previous INDEX] FILE.spk ...
   spk --root /path/to/silen get ./FILE.spk
   spk --root /path/to/silen rm PACKAGE
   spk --root /path/to/silen ls

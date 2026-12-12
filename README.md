@@ -35,6 +35,7 @@ run `spk get`, `spk rm` and `spk ls` directly. System repository config
 lives at `/etc/spk/repository.toml`. You can run `spk sync`, `spk search`
 and `spk info` as a regular user with that configuration. Run
 `sudo spk sync` to refresh the system cache before installing packages.
+Search, info and `ls -a` can read that signed index as a regular user.
 Live-system upgrades are in development.
 See [SPEC.md](SPEC.md) for the formats and signing workflow.
 

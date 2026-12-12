@@ -31,36 +31,13 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 		return errors.New("asset directory contains characters forbidden in the index")
 	}
 
-	var content bytes.Buffer
-	fmt.Fprintf(&content, "SPK1 %d\n", serial)
-	records := make([]record, 0, len(archives))
-	seen := map[string]bool{}
-	slices.Sort(archives)
-	for _, archive := range archives {
-		r, err := indexPackage(directory, archive)
-		if err != nil {
-			return fmt.Errorf("%s: %w", archive, err)
-		}
-		if seen[r.Filename] {
-			return fmt.Errorf("duplicate archive %q", r.Filename)
-		}
-		seen[r.Filename] = true
-		if len(records) != 0 {
-			content.WriteByte('\n')
-		}
-		fmt.Fprintf(&content, "name=%q\nversion=%q\nrelease=\"%d\"\narch=%q\ndepends=%q\nfilename=%q\nsha256=%q\nurl=%q\n",
-			r.Name, r.Version, r.Release, r.Architecture, strings.Join(r.Depends, " "), r.Filename, r.SHA256, r.URL)
-		if content.Len()+2*ed25519.SignatureSize+1 > maxIndex {
-			return errors.New("repository index exceeds size limit")
-		}
-		records = append(records, r)
+	info, err := os.Lstat(keyFile)
+	if err != nil {
+		return err
 	}
-	for _, r := range records {
-		if err := downloadPackage(r, io.Discard); err != nil {
-			return fmt.Errorf("%s: %w", r.Filename, err)
-		}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return errors.New("signing key must be an owner-only regular file")
 	}
-
 	raw, err := readBoundedFile(keyFile, maxMetadata)
 	if err != nil {
 		return err
@@ -80,6 +57,55 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 		return errors.New("expected an Ed25519 signing key")
 	}
 	defer clear(key)
+	var records []record
+	seen := map[string]bool{}
+	if archives[0] == "--previous" {
+		if len(archives) < 3 {
+			return errors.New("--previous requires a signed index and new archives")
+		}
+		prior, err := readIndex(archives[1], key.Public().(ed25519.PublicKey))
+		if err != nil {
+			return fmt.Errorf("previous index: %w", err)
+		}
+		if serial <= prior.Serial {
+			return errors.New("repository serial must increase")
+		}
+		records = prior.Records
+		for _, r := range records {
+			seen[r.Filename] = true
+		}
+		archives = archives[2:]
+	}
+	slices.Sort(archives)
+	for _, archive := range archives {
+		r, err := indexPackage(directory, archive)
+		if err != nil {
+			return fmt.Errorf("%s: %w", archive, err)
+		}
+		if seen[r.Filename] {
+			return fmt.Errorf("duplicate archive %q", r.Filename)
+		}
+		seen[r.Filename] = true
+		records = append(records, r)
+	}
+	var content bytes.Buffer
+	fmt.Fprintf(&content, "SPK1 %d\n", serial)
+	for i, r := range records {
+		if i != 0 {
+			content.WriteByte('\n')
+		}
+		fmt.Fprintf(&content, "name=%q\nversion=%q\nrelease=\"%d\"\narch=%q\ndepends=%q\nfilename=%q\nsha256=%q\nurl=%q\n",
+			r.Name, r.Version, r.Release, r.Architecture, strings.Join(r.Depends, " "), r.Filename, r.SHA256, r.URL)
+		if content.Len()+2*ed25519.SignatureSize+1 > maxIndex {
+			return errors.New("repository index exceeds size limit")
+		}
+	}
+	for _, r := range records {
+		if err := downloadPackage(r, io.Discard); err != nil {
+			return fmt.Errorf("%s: %w", r.Filename, err)
+		}
+	}
+
 	signature := ed25519.Sign(key, content.Bytes())
 	signed := fmt.Appendf(nil, "%x\n%s", signature, content.Bytes())
 	if _, err := verifyIndex(signed, key.Public().(ed25519.PublicKey)); err != nil {

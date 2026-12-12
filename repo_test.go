@@ -240,6 +240,17 @@ func TestIndexRequiresMatchingPublishedAssets(t *testing.T) {
 		t.Fatalf("unexpected index record %#v", r)
 	}
 
+	previous := filepath.Join(t.TempDir(), "index.signed")
+	if err := os.WriteFile(previous, out.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ serial, want string }{{"5", "serial must increase"}, {"6", "duplicate archive"}} {
+		diag.Reset()
+		out.Reset()
+		if run([]string{"index", tc.serial, args[2], keyFile, "--previous", previous, file}, &out, &diag) != 1 || out.Len() != 0 || !strings.Contains(diag.String(), tc.want) {
+			t.Fatalf("previous index: %s", &diag)
+		}
+	}
 	for i, want := range []string{"HTTP status 404", "does not match the signed SHA-256"} {
 		mode.Store(int32(i + 1))
 		out.Reset()

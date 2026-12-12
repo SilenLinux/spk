@@ -28,7 +28,10 @@ const (
 	maxDownload = 68 << 30
 )
 
+const systemIndex = "/var/cache/spk/index.signed"
+
 type repository struct {
+	system    bool
 	URL       string `toml:"url"`
 	PublicKey string `toml:"public_key"`
 }
@@ -235,6 +238,7 @@ func localRepository(native bool) (repository, []byte, string, error) {
 			if root, rootErr := openIndependentRoot(); rootErr == nil {
 				defer root.Close()
 				raw, err = readSystemRepository(root)
+				repo.system = true
 			}
 		}
 		if err != nil {
@@ -326,6 +330,16 @@ func cacheIndex(name string, key, raw []byte) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
+	if name == systemIndex {
+		if err := os.Chmod(dir, 0711); err != nil {
+			tmp.Close()
+			return err
+		}
+		if err := tmp.Chmod(0644); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
 	_, writeErr := tmp.Write(raw)
 	err = errors.Join(writeErr, tmp.Sync(), tmp.Close())
 	if err != nil {
@@ -340,6 +354,14 @@ func cacheIndex(name string, key, raw []byte) error {
 	}
 	defer parent.Close()
 	return parent.Sync()
+}
+
+func readIndex(name string, key []byte) (index, error) {
+	raw, err := readBoundedFile(name, maxIndex)
+	if err != nil {
+		return index{}, err
+	}
+	return verifyIndex(raw, key)
 }
 
 func queryRepository(command, term string, stdout io.Writer) error {
@@ -359,13 +381,17 @@ func queryRepository(command, term string, stdout io.Writer) error {
 		}
 		return cacheIndex(name, key, raw)
 	}
-	raw, err := readBoundedFile(name, maxIndex)
+	idx, err := readIndex(name, key)
+	if repo.system {
+		shared, sharedErr := readIndex(systemIndex, key)
+		if sharedErr == nil && (errors.Is(err, os.ErrNotExist) || (err == nil && shared.Serial > idx.Serial)) {
+			idx, err = shared, nil
+		} else if errors.Is(err, os.ErrNotExist) && sharedErr != nil {
+			err = sharedErr
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("cached index (run spk sync): %w", err)
-	}
-	idx, err := verifyIndex(raw, key)
-	if err != nil {
-		return err
 	}
 	found := false
 	var last string

@@ -163,7 +163,10 @@ file outside Git and the recipe containers.
 spk index "$serial" "$asset_directory_url" "$signing_key_file" ./*.spk > index.signed.new
 ```
 
-Pass the complete set of archives for the index. The command checks each
+For the first index, pass all archives. For later releases add
+`--previous index.signed` before the new archives. SPK checks the previous
+signature with the same key, requires a higher serial and rejects repeated
+filenames. Older records keep their original URLs. The command checks each
 local archive, then downloads and hashes the matching HTTPS release asset.
 It writes the signed index only after every asset has been verified. Upload
 the finished index to the repository URL after the command succeeds.
