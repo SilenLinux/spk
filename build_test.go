@@ -56,6 +56,26 @@ func TestPackStage(t *testing.T) {
 	}
 }
 
+func TestPackRejectsPrivilegedModes(t *testing.T) {
+	stage := t.TempDir()
+	path := filepath.Join(stage, "usr/bin/hello")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("hello\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	m := metadata{Name: "hello", Version: "1.0", Release: 1, Architecture: "x86_64", Description: "Hello", License: "MIT"}
+	for _, bit := range []os.FileMode{os.ModeSetuid, os.ModeSetgid, os.ModeSticky} {
+		if err := os.Chmod(path, 0755|bit); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := packStage(stage, t.TempDir(), m); err == nil {
+			t.Errorf("packed a file with mode bit %v", bit)
+		}
+	}
+}
+
 func TestRootlessRecipe(t *testing.T) {
 	image := os.Getenv("SPK_TEST_PODMAN_IMAGE")
 	if image == "" {

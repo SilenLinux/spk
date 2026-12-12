@@ -95,6 +95,10 @@ sizes. The binary SHA-256 from the signed index also covers paths, symlink
 targets, modes and metadata. `spk verify` checks the archive and manifest
 internally. It does not authenticate a local file.
 
+Payload modes may contain only the ordinary read, write and execute
+permission bits. SPK rejects setuid, setgid and sticky bits during both
+packing and verification.
+
 ## Source packages
 
 A source build starts from a Bash SPKBUILD recipe. It builds and packages a
