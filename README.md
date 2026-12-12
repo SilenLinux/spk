@@ -50,3 +50,14 @@ verified binary package in the recipe directory. On failure it keeps a
 build log there. The image must contain the recipe's dependencies. SPK checks
 them against `/usr/share/spk/build-packages` before compiling. The official
 image and automatic build dependency provisioning are still in development.
+
+On a terminal, `get`, `rm`, `sync` and `build` show the current step.
+Download percentages refer to the current archive when the server gives
+its length. The byte counter includes all downloads in the transaction.
+Cached packages add zero network bytes. SPK reports installed size after
+checking the package manifests. The signed index does not carry sizes.
+
+Use `spk --plain COMMAND` for script-friendly output on a terminal. SPK
+uses plain output automatically when either output stream is redirected,
+in CI, or with `TERM=dumb`. Set `NO_COLOR` to keep the indicator without
+color. SPK uses ASCII on the Linux console and outside UTF-8 locales.

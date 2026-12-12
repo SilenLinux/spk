@@ -88,7 +88,7 @@ package() {
 	if err := os.WriteFile(filepath.Join(work, "SPKBUILD"), []byte(recipe), 0644); err != nil {
 		t.Fatal(err)
 	}
-	binary, err := runRecipe(work, image, false)
+	binary, err := runRecipe(t.Context(), work, image, false)
 	if err != nil {
 		logs, _ := filepath.Glob(filepath.Join(work, "*.log"))
 		for _, path := range logs {

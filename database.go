@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -228,7 +229,12 @@ func ownedPath(name string) bool {
 		strings.HasPrefix(name, "boot/")) && name != "etc/spk" && !strings.HasPrefix(name, "etc/spk/")
 }
 
-func targetCommand(target, command, argument string, stdout io.Writer) error {
+func targetCommand(ctx context.Context, target, command, argument string, ui *terminal) error {
+	if command != "ls" {
+		ui.start()
+		defer ui.finish()
+		ui.step("Opening transaction", "", nil)
+	}
 	var root *os.Root
 	var err error
 	native := target == ""
@@ -260,7 +266,7 @@ func targetCommand(target, command, argument string, stdout io.Writer) error {
 		info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		return errors.New("unsafe SPK lock file")
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockExclusive(ctx, lock); err != nil {
 		return err
 	}
 
@@ -282,57 +288,95 @@ func targetCommand(target, command, argument string, stdout io.Writer) error {
 		slices.Sort(names)
 		for _, name := range names {
 			m := db.Packages[name].Metadata
-			if _, err := fmt.Fprintf(stdout, "%s %s-%d\n", m.Name, m.Version, m.Release); err != nil {
+			if _, err := fmt.Fprintf(ui.out, "%s %s-%d\n", ui.paint("94", m.Name), m.Version, m.Release); err != nil {
 				return err
 			}
 		}
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := root.Mkdir(txDir, 0700); err != nil {
 		return err
 	}
 	tx := transaction{Generation: db.Generation + 1, Install: command == "get"}
 	var operationErr error
+	var installed int
+	var size int64
 	if tx.Install {
 		if strings.Contains(argument, "/") {
-			operationErr = planInstall(root, &db, &tx, argument, nil)
+			ui.step("Verifying and extracting", filepath.Base(argument), nil)
+			var m metadata
+			m, operationErr = planInstall(ctx, root, &db, &tx, argument, nil)
+			if operationErr == nil {
+				ui.packageLine(m, false)
+				installed, size = 1, m.InstalledSize
+			}
 		} else {
-			operationErr = installFromRepository(root, &db, &tx, argument, native)
+			installed, size, operationErr = installFromRepository(ctx, root, &db, &tx, argument, native, ui)
 		}
 	} else {
-		operationErr = planRemove(root, &db, &tx, argument)
+		ui.step("Checking removal", argument, nil)
+		operationErr = planRemove(ctx, root, &db, &tx, argument)
 	}
 	if operationErr == nil {
-		operationErr = commitTransaction(root, &db, tx)
+		operationErr = ctx.Err()
+	}
+	if operationErr == nil {
+		progress := &progressCount{files: true}
+		progress.total.Store(int64(len(tx.Files)))
+		if tx.Install {
+			ui.line("Installed size  " + byteSize(size))
+			ui.step("Installing files", "", progress)
+		} else {
+			ui.step("Removing files", argument, progress)
+		}
+		operationErr = commitTransaction(root, &db, tx, progress)
 	}
 	var saved database
 	err = readState(root, dbPath, &saved)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errors.Join(operationErr, err)
 	}
-	return errors.Join(operationErr, recoverTransaction(root, saved.Generation))
+	if operationErr == nil {
+		ui.step("Finishing transaction", "", nil)
+	}
+	if err := errors.Join(operationErr, recoverTransaction(root, saved.Generation)); err != nil {
+		return err
+	}
+	ui.clear()
+	switch {
+	case tx.Install && installed == 1:
+		ui.completion(fmt.Sprintf("Installed 1 package (%s)", byteSize(size)))
+	case tx.Install:
+		ui.completion(fmt.Sprintf("Installed %d packages (%s)", installed, byteSize(size)))
+	default:
+		ui.completion("Removed " + argument)
+	}
+	return nil
 }
 
-func planInstall(root *os.Root, db *database, tx *transaction, archive string, expected *record) error {
+func planInstall(ctx context.Context, root *os.Root, db *database, tx *transaction, archive string, expected *record) (metadata, error) {
 	if !strings.HasSuffix(archive, ".spk") {
-		return errors.New("expected a local .spk package")
+		return metadata{}, errors.New("expected a local .spk package")
 	}
 	input, err := os.OpenFile(archive, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return err
+		return metadata{}, err
 	}
 	defer input.Close()
 	inputInfo, err := input.Stat()
 	if err != nil {
-		return err
+		return metadata{}, err
 	}
 	if !inputInfo.Mode().IsRegular() {
-		return errors.New("local package must be a regular file")
+		return metadata{}, errors.New("local package must be a regular file")
 	}
 	members := map[string]installedFile{}
 	dirs := map[string]bool{}
 	hash := sha256.New()
-	m, err := scanPackage(io.TeeReader(input, hash), func(h *tar.Header, name string, content io.Reader) error {
+	m, err := scanPackage(io.TeeReader(contextReader{ctx, input}, hash), func(h *tar.Header, name string, content io.Reader) error {
 		if name == "usr" || name == "etc" || name == "boot" {
 			if h.Typeflag != tar.TypeDir {
 				return fmt.Errorf("top-level path %q must be a directory", name)
@@ -374,28 +418,28 @@ func planInstall(root *os.Root, db *database, tx *transaction, archive string, e
 		return nil
 	})
 	if err != nil {
-		return err
+		return metadata{}, err
 	}
 	if expected == nil {
 		if filepath.Base(archive) != m.filename() {
-			return fmt.Errorf("package filename must be %q", m.filename())
+			return metadata{}, fmt.Errorf("package filename must be %q", m.filename())
 		}
 	} else if m.Name != expected.Name || m.Version != expected.Version || m.Release != expected.Release ||
 		m.Architecture != expected.Architecture || !slices.Equal(m.Depends, expected.Depends) ||
 		fmt.Sprintf("%x", hash.Sum(nil)) != expected.SHA256 {
-		return fmt.Errorf("package %q does not match the signed index", expected.Name)
+		return metadata{}, fmt.Errorf("package %q does not match the signed index", expected.Name)
 	}
 	if _, exists := db.Packages[m.Name]; exists {
-		return fmt.Errorf("%s is already installed (upgrades are pending)", m.Name)
+		return metadata{}, fmt.Errorf("%s is already installed (upgrades are pending)", m.Name)
 	}
 	for _, dep := range m.Depends {
 		if _, exists := db.Packages[dep]; !exists {
-			return fmt.Errorf("missing dependency %q (install it from the repository first)", dep)
+			return metadata{}, fmt.Errorf("missing dependency %q (install it from the repository first)", dep)
 		}
 	}
 	for _, dir := range tx.Dirs {
 		if _, conflict := members[dir]; conflict {
-			return fmt.Errorf("%q conflicts with a planned directory", dir)
+			return metadata{}, fmt.Errorf("%q conflicts with a planned directory", dir)
 		}
 	}
 	var parents []string
@@ -410,7 +454,7 @@ func planInstall(root *os.Root, db *database, tx *transaction, archive string, e
 		} else if err := trustedDir(root, dir); errors.Is(err, os.ErrNotExist) {
 			missing[dir] = true
 		} else if err != nil {
-			return err
+			return metadata{}, err
 		}
 		if missing[dir] && !slices.Contains(tx.Dirs, dir) {
 			tx.Dirs = append(tx.Dirs, dir)
@@ -420,23 +464,23 @@ func planInstall(root *os.Root, db *database, tx *transaction, archive string, e
 	for _, p := range db.Packages {
 		for name := range p.Files {
 			if _, conflict := members[name]; conflict || dirs[name] {
-				return fmt.Errorf("%q is owned by %s", name, p.Metadata.Name)
+				return metadata{}, fmt.Errorf("%q is owned by %s", name, p.Metadata.Name)
 			}
 		}
 	}
 	for _, name := range tx.Files {
 		if _, err := root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
 			if err != nil {
-				return err
+				return metadata{}, err
 			}
-			return fmt.Errorf("existing file at %q", name)
+			return metadata{}, fmt.Errorf("existing file at %q", name)
 		}
 	}
 	db.Packages[m.Name] = installedPackage{Metadata: m, Files: members}
-	return nil
+	return m, nil
 }
 
-func planRemove(root *os.Root, db *database, tx *transaction, name string) error {
+func planRemove(ctx context.Context, root *os.Root, db *database, tx *transaction, name string) error {
 	p, exists := db.Packages[name]
 	if !exists {
 		return fmt.Errorf("package %q is not installed", name)
@@ -451,6 +495,9 @@ func planRemove(root *os.Root, db *database, tx *transaction, name string) error
 		}
 	}
 	for name, file := range p.Files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !ownedPath(name) {
 			return fmt.Errorf("invalid owned path %q", name)
 		}
@@ -520,7 +567,7 @@ func txEntry(i int) string {
 	return fmt.Sprintf("%s/%d", txDir, i)
 }
 
-func commitTransaction(root *os.Root, db *database, tx transaction) error {
+func commitTransaction(root *os.Root, db *database, tx transaction, progress *progressCount) error {
 	if tx.Generation == 0 {
 		return errors.New("installed database generation overflow")
 	}
@@ -567,6 +614,7 @@ func commitTransaction(root *os.Root, db *database, tx transaction) error {
 		if err := syncDir(root, path.Dir(name)); err != nil {
 			return err
 		}
+		progress.read.Add(1)
 	}
 	if err := root.Rename(txDir+"/next", dbPath); err != nil {
 		return err

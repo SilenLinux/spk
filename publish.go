@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -101,7 +102,7 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 		}
 	}
 	for _, r := range records {
-		if err := downloadPackage(r, io.Discard); err != nil {
+		if _, err := downloadPackage(context.Background(), r, io.Discard, nil); err != nil {
 			return fmt.Errorf("%s: %w", r.Filename, err)
 		}
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -170,7 +171,10 @@ func writeArchive(root *os.Root, archive *tar.Writer, m metadata) error {
 	return nil
 }
 
-func buildRecipe(stdout io.Writer) error {
+func buildRecipe(ctx context.Context, ui *terminal) error {
+	ui.start()
+	defer ui.finish()
+	ui.step("Preparing build", "", nil)
 	const prefix = "ghcr.io/silenlinux/build@sha256:"
 	image := os.Getenv("SPK_BUILD_IMAGE")
 	digest, ok := strings.CutPrefix(image, prefix)
@@ -181,15 +185,20 @@ func buildRecipe(stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	name, err := runRecipe(cwd, image, true)
+	ui.step("Building package", "", nil)
+	name, err := runRecipe(ctx, cwd, image, true)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(stdout, name)
-	return err
+	ui.clear()
+	if _, err := fmt.Fprintln(ui.out, name); err != nil {
+		return err
+	}
+	ui.completion("Package built")
+	return nil
 }
 
-func runRecipe(directory, image string, official bool) (string, error) {
+func runRecipe(ctx context.Context, directory, image string, official bool) (string, error) {
 	if os.Geteuid() == 0 {
 		return "", errors.New("spk build requires a regular user and rootless Podman")
 	}
@@ -259,7 +268,9 @@ func runRecipe(directory, image string, official bool) (string, error) {
 		return "", err
 	}
 	defer log.Close()
-	cmd := exec.Command("podman", args...)
+	cmd := exec.CommandContext(ctx, "podman", args...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 10 * time.Second
 	for _, variable := range os.Environ() {
 		if !strings.HasPrefix(variable, "CONTAINERS_CONF=") && !strings.HasPrefix(variable, "CONTAINERS_CONF_OVERRIDE=") {
 			cmd.Env = append(cmd.Env, variable)
@@ -269,7 +280,10 @@ func runRecipe(directory, image string, official bool) (string, error) {
 	cmd.Stdin = strings.NewReader(recipeScript)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("container build failed: %w (see %s)", err, log.Name())
+		return "", fmt.Errorf("container build failed: %w (see %s)", errors.Join(err, ctx.Err()), log.Name())
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	result, err := os.OpenRoot(filepath.Join(work, "result"))
 	if err != nil {

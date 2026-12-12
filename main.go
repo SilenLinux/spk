@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 )
 
 const version = "0.1.0"
@@ -13,6 +18,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `spk `+version+` - Silen package manager
 
 Usage:
+  spk [--plain] COMMAND
   spk get PACKAGE
   spk rm PACKAGE
   spk ls [-a]
@@ -32,6 +38,16 @@ Usage:
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runContext(context.Background(), args, stdout, stderr)
+}
+
+func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	plain := len(args) > 0 && args[0] == "--plain"
+	if plain {
+		args = args[1:]
+	}
+	ui := newTerminal(stdout, stderr, plain)
+
 	if len(args) == 0 {
 		printUsage(stdout)
 		return 0
@@ -54,9 +70,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return usage("--root requires an absolute directory path")
 		}
 		if len(args) == 2 && args[1] == "ls" {
-			err = targetCommand(args[0], args[1], "", stdout)
+			err = targetCommand(ctx, args[0], args[1], "", ui)
 		} else if len(args) == 3 && (args[1] == "get" || args[1] == "rm") {
-			err = targetCommand(args[0], args[1], args[2], stdout)
+			err = targetCommand(ctx, args[0], args[1], args[2], ui)
 		} else {
 			return usage("--root expects a path followed by get, rm or ls")
 		}
@@ -88,16 +104,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		case "verify":
 			err = verifyFile(args[0], stdout)
 		case "get", "rm":
-			err = targetCommand("", command, args[0], stdout)
+			err = targetCommand(ctx, "", command, args[0], ui)
 		default:
-			err = queryRepository(command, args[0], stdout)
+			err = queryRepository(ctx, command, args[0], ui)
 		}
 	case "ls":
 		switch {
 		case len(args) == 0:
-			err = targetCommand("", command, "", stdout)
+			err = targetCommand(ctx, "", command, "", ui)
 		case len(args) == 1 && args[0] == "-a":
-			err = queryRepository(command, "", stdout)
+			err = queryRepository(ctx, command, "", ui)
 		default:
 			return usage("ls accepts only the optional -a flag")
 		}
@@ -107,9 +123,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		switch command {
 		case "build":
-			err = buildRecipe(stdout)
+			err = buildRecipe(ctx, ui)
 		case "sync":
-			err = queryRepository(command, "", stdout)
+			err = queryRepository(ctx, command, "", ui)
 		default:
 			return pending()
 		}
@@ -117,7 +133,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return usage("unknown command " + command)
 	}
 	if err != nil {
+		if ui.stage != "" {
+			err = fmt.Errorf("%s: %w", ui.stage, err)
+		}
 		fmt.Fprintln(stderr, "spk:", err)
+		if errors.Is(err, context.Canceled) {
+			return 130
+		}
 		return 1
 	}
 	return 0
@@ -141,5 +163,50 @@ func verifyFile(name string, stdout io.Writer) error {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	args := os.Args[1:]
+	command := args
+	if len(command) > 0 && command[0] == "--plain" {
+		command = command[1:]
+	}
+	if len(command) == 0 {
+		os.Exit(run(args, os.Stdout, os.Stderr))
+	}
+	switch command[0] {
+	case "get", "rm", "ls", "sync", "build", "--root":
+	default:
+		os.Exit(run(args, os.Stdout, os.Stderr))
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := runContext(ctx, args, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+type contextReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
+func lockExclusive(ctx context.Context, file *os.File) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err != syscall.EWOULDBLOCK && err != syscall.EINTR {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

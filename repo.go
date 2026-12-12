@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -283,8 +284,12 @@ func repositoryClient(timeout time.Duration) *http.Client {
 	}
 }
 
-func downloadIndex(address string) ([]byte, error) {
-	response, err := repositoryClient(45 * time.Second).Get(address)
+func downloadIndex(ctx context.Context, address string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := repositoryClient(45 * time.Second).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -295,11 +300,13 @@ func downloadIndex(address string) ([]byte, error) {
 	return readLimited(response.Body, maxIndex)
 }
 
-func cacheIndex(name string, key, raw []byte) error {
+func cacheIndex(ctx context.Context, name string, key, raw []byte, ui *terminal) error {
+	ui.step("Verifying repository signature", "", nil)
 	next, err := verifyIndex(raw, key)
 	if err != nil {
 		return err
 	}
+	ui.step("Saving repository index", "", nil)
 	dir := filepath.Dir(name)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -309,7 +316,7 @@ func cacheIndex(name string, key, raw []byte) error {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockExclusive(ctx, lock); err != nil {
 		return err
 	}
 	previous, err := readBoundedFile(name, maxIndex)
@@ -323,6 +330,9 @@ func cacheIndex(name string, key, raw []byte) error {
 			return errors.New("repository index went backwards or reused a serial")
 		}
 	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".index-")
@@ -364,7 +374,12 @@ func readIndex(name string, key []byte) (index, error) {
 	return verifyIndex(raw, key)
 }
 
-func queryRepository(command, term string, stdout io.Writer) error {
+func queryRepository(ctx context.Context, command, term string, ui *terminal) error {
+	if command == "sync" {
+		ui.start()
+		defer ui.finish()
+		ui.step("Synchronizing repository", "", nil)
+	}
 	native := false
 	if root, err := openNativeTarget(); err == nil {
 		native = true
@@ -375,11 +390,16 @@ func queryRepository(command, term string, stdout io.Writer) error {
 		return err
 	}
 	if command == "sync" {
-		raw, err := downloadIndex(repo.URL)
+		raw, err := downloadIndex(ctx, repo.URL)
 		if err != nil {
 			return err
 		}
-		return cacheIndex(name, key, raw)
+		if err := cacheIndex(ctx, name, key, raw, ui); err != nil {
+			return err
+		}
+		ui.clear()
+		ui.completion("Repository synchronized")
+		return nil
 	}
 	idx, err := readIndex(name, key)
 	if repo.system {
@@ -405,13 +425,13 @@ func queryRepository(command, term string, stdout io.Writer) error {
 			if r.Name != term {
 				continue
 			}
-			_, err = fmt.Fprintf(stdout, "%s %s-%d %s\nDepends: %s\nFile: %s\nSHA256: %s\n",
-				r.Name, r.Version, r.Release, r.Architecture, strings.Join(r.Depends, " "), r.Filename, r.SHA256)
+			_, err = fmt.Fprintf(ui.out, "%s %s-%d %s\nDepends: %s\nFile: %s\nSHA256: %s\n",
+				ui.paint("94", r.Name), r.Version, r.Release, r.Architecture, strings.Join(r.Depends, " "), r.Filename, r.SHA256)
 			return err
 		case "search", "ls":
 			if strings.Contains(r.Name, term) {
 				found = true
-				if _, err := fmt.Fprintf(stdout, "%s %s-%d\n", r.Name, r.Version, r.Release); err != nil {
+				if _, err := fmt.Fprintf(ui.out, "%s %s-%d\n", ui.paint("94", r.Name), r.Version, r.Release); err != nil {
 					return err
 				}
 			}
@@ -423,39 +443,57 @@ func queryRepository(command, term string, stdout io.Writer) error {
 	return nil
 }
 
-func installFromRepository(root *os.Root, db *database, tx *transaction, name string, native bool) error {
+func installFromRepository(ctx context.Context, root *os.Root, db *database, tx *transaction, name string, native bool, ui *terminal) (int, int64, error) {
 	if !packageName.MatchString(name) {
-		return fmt.Errorf("invalid package name %q", name)
+		return 0, 0, fmt.Errorf("invalid package name %q", name)
 	}
 	if _, exists := db.Packages[name]; exists {
-		return fmt.Errorf("%s is already installed (upgrades are pending)", name)
+		return 0, 0, fmt.Errorf("%s is already installed (upgrades are pending)", name)
 	}
+	ui.step("Verifying repository signature", "", nil)
 	_, key, cache, err := localRepository(native)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	raw, err := readBoundedFile(cache, maxIndex)
 	if err != nil {
-		return fmt.Errorf("cached index (run spk sync): %w", err)
+		return 0, 0, fmt.Errorf("cached index (run spk sync): %w", err)
 	}
 	idx, err := verifyIndex(raw, key)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
+	ui.step("Resolving dependencies", "", nil)
 	packages, err := resolve(idx.Records, db.Packages, name)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
-	for _, r := range packages {
-		archive, err := cachePackage(filepath.Join(filepath.Dir(cache), "packages"), r)
+	ui.packageLine(packages[len(packages)-1].metadata, false)
+	for _, r := range packages[:len(packages)-1] {
+		ui.packageLine(r.metadata, true)
+	}
+	ui.line("Repository signature verified")
+	var downloaded, size int64
+	for i, r := range packages {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
+		detail := fmt.Sprintf("%d/%d %s", i+1, len(packages), r.Name)
+		ui.step("Checking package cache", detail, nil)
+		archive, n, err := cachePackage(ctx, filepath.Join(filepath.Dir(cache), "packages"), r, ui, detail, downloaded)
 		if err != nil {
-			return fmt.Errorf("%s: %w", r.Name, err)
+			return 0, 0, fmt.Errorf("%s: %w", r.Name, err)
 		}
-		if err := planInstall(root, db, tx, archive, &r); err != nil {
-			return err
+		downloaded += n
+		ui.step("Verifying and extracting", detail, nil)
+		m, err := planInstall(ctx, root, db, tx, archive, &r)
+		if err != nil {
+			return 0, 0, fmt.Errorf("%s: %w", r.Name, err)
 		}
+		size += m.InstalledSize
 	}
-	return nil
+	ui.line("Total downloaded  " + byteSize(downloaded))
+	return len(packages), size, nil
 }
 
 func resolve(records []record, installed map[string]installedPackage, name string) ([]record, error) {
@@ -494,47 +532,59 @@ func resolve(records []record, installed map[string]installedPackage, name strin
 	return result, err
 }
 
-func cachePackage(dir string, r record) (string, error) {
+func cachePackage(ctx context.Context, dir string, r record, ui *terminal, detail string, downloaded int64) (string, int64, error) {
 	name := filepath.Join(dir, r.SHA256+".spk")
 	if _, err := os.Lstat(name); err == nil {
-		return name, nil
+		return name, 0, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
+		return "", 0, err
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	tmp, err := os.CreateTemp(dir, ".package-")
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer os.Remove(tmp.Name())
-	err = errors.Join(downloadPackage(r, tmp), tmp.Sync(), tmp.Close())
-	if err != nil {
-		return "", err
+	progress := &progressCount{base: downloaded}
+	ui.step("Downloading", detail, progress)
+	n, err := downloadPackage(ctx, r, tmp, progress)
+	if err := errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
+		return "", 0, err
 	}
-	return name, os.Rename(tmp.Name(), name)
+	return name, n, os.Rename(tmp.Name(), name)
 }
 
-func downloadPackage(r record, output io.Writer) error {
-	response, err := repositoryClient(30 * time.Minute).Get(r.URL)
+func downloadPackage(ctx context.Context, r record, output io.Writer, progress *progressCount) (int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.URL, nil)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	response, err := repositoryClient(30 * time.Minute).Do(req)
+	if err != nil {
+		return 0, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("package HTTP status %d", response.StatusCode)
+		return 0, fmt.Errorf("package HTTP status %d", response.StatusCode)
 	}
 	if response.ContentLength > maxDownload {
-		return errors.New("package download exceeds size limit")
+		return 0, errors.New("package download exceeds size limit")
 	}
 	hash := sha256.New()
-	n, err := io.Copy(io.MultiWriter(output, hash), io.LimitReader(response.Body, maxDownload+1))
+	var dest io.Writer = io.MultiWriter(output, hash)
+	if progress != nil {
+		progress.total.Store(response.ContentLength)
+		dest = io.MultiWriter(dest, progress)
+	}
+	n, err := io.Copy(dest, io.LimitReader(response.Body, maxDownload+1))
 	if err != nil {
-		return err
+		return n, err
 	}
 	if n > maxDownload || fmt.Sprintf("%x", hash.Sum(nil)) != r.SHA256 {
-		return errors.New("package download does not match the signed SHA-256")
+		return n, errors.New("package download does not match the signed SHA-256")
 	}
-	return nil
+	return n, nil
 }
