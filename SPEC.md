@@ -96,8 +96,9 @@ targets, modes and metadata. `spk verify` checks the archive and manifest
 internally. It does not authenticate a local file.
 
 Payload modes may contain only the ordinary read, write and execute
-permission bits. SPK rejects setuid, setgid and sticky bits during both
-packing and verification.
+permission bits. Packing normalizes directory modes to 0755 and rejects
+setuid, setgid and sticky bits on other entries. Verification rejects
+all three bits on archive entries.
 
 ## Source packages
 
