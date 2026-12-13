@@ -37,6 +37,13 @@ type repository struct {
 	PublicKey string `toml:"public_key"`
 }
 
+func indexHint(system bool) string {
+	if system {
+		return "system repository index is missing; run: sudo spk sync"
+	}
+	return "repository index is missing; run: spk sync"
+}
+
 type record struct {
 	metadata
 	Filename string
@@ -200,11 +207,11 @@ func readBoundedFile(name string, limit int64) ([]byte, error) {
 
 func localRepository(native bool) (repository, []byte, string, error) {
 	var repo repository
-	var cache string
+	var indexPath string
 	var raw []byte
 	var err error
 	if native {
-		cache = "/var/cache/spk"
+		indexPath = systemIndex
 		root, rootErr := openNativeTarget()
 		if rootErr != nil {
 			return repo, nil, "", rootErr
@@ -213,7 +220,7 @@ func localRepository(native bool) (repository, []byte, string, error) {
 		if err := trustedDir(root, "var/cache"); err != nil {
 			return repo, nil, "", err
 		}
-		if err := root.Mkdir("var/cache/spk", 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		if err := root.Mkdir("var/cache/spk", 0711); err != nil && !errors.Is(err, os.ErrExist) {
 			return repo, nil, "", err
 		}
 		if err := trustedDir(root, "var/cache/spk"); err != nil {
@@ -223,6 +230,7 @@ func localRepository(native bool) (repository, []byte, string, error) {
 		if err != nil {
 			return repo, nil, "", err
 		}
+		repo.system = true
 	} else {
 		config, err := os.UserConfigDir()
 		if err != nil {
@@ -233,7 +241,7 @@ func localRepository(native bool) (repository, []byte, string, error) {
 			return repo, nil, "", err
 		}
 		name := filepath.Join(config, "spk", "repository.toml")
-		cache = filepath.Join(dir, "spk")
+		indexPath = filepath.Join(dir, "spk", "index.signed")
 		raw, err = readBoundedFile(name, maxMetadata)
 		if errors.Is(err, os.ErrNotExist) {
 			if root, rootErr := openIndependentRoot(); rootErr == nil {
@@ -253,7 +261,36 @@ func localRepository(native bool) (repository, []byte, string, error) {
 	if err != nil || len(key) != ed25519.PublicKeySize || !httpsURL(repo.URL) {
 		return repo, nil, "", errors.New("repository needs an HTTPS url and a hex Ed25519 public_key")
 	}
-	return repo, key, filepath.Join(cache, "index.signed"), nil
+	return repo, key, indexPath, nil
+}
+
+func readSystemIndex(name string, key []byte) (index, error) {
+	if err := systemIndexFile(name); err != nil {
+		return index{}, err
+	}
+	return readIndex(name, key)
+}
+
+func systemIndexFile(name string) error {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 ||
+		info.Sys().(*syscall.Stat_t).Uid != 0 || info.Sys().(*syscall.Stat_t).Gid != 0 {
+		return errors.New("unsafe system repository index")
+	}
+	return nil
+}
+
+func systemIndexError(err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return errors.New(indexHint(true))
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return errors.New("system repository index is not readable; run: sudo spk sync")
+	}
+	return fmt.Errorf("cached index: %w", err)
 }
 
 func readSystemRepository(root *os.Root) ([]byte, error) {
@@ -318,6 +355,11 @@ func cacheIndex(ctx context.Context, name string, key, raw []byte, ui *terminal)
 	defer lock.Close()
 	if err := lockExclusive(ctx, lock); err != nil {
 		return err
+	}
+	if name == systemIndex {
+		if err := systemIndexFile(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	previous, err := readBoundedFile(name, maxIndex)
 	switch {
@@ -398,20 +440,36 @@ func queryRepository(ctx context.Context, command, term string, ui *terminal) er
 			return err
 		}
 		ui.clear()
-		ui.completion("Repository synchronized")
+		if native {
+			ui.completion("System repository synchronized.")
+		} else {
+			ui.completion("User repository synchronized.")
+		}
 		return nil
 	}
-	idx, err := readIndex(name, key)
-	if repo.system {
-		shared, sharedErr := readIndex(systemIndex, key)
-		if sharedErr == nil && (errors.Is(err, os.ErrNotExist) || (err == nil && shared.Serial > idx.Serial)) {
-			idx, err = shared, nil
-		} else if errors.Is(err, os.ErrNotExist) && sharedErr != nil {
-			err = sharedErr
+	var idx index
+	if native {
+		idx, err = readSystemIndex(name, key)
+		if err != nil {
+			return systemIndexError(err)
 		}
-	}
-	if err != nil {
-		return fmt.Errorf("cached index (run spk sync): %w", err)
+	} else {
+		idx, err = readIndex(name, key)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("cached index: %w", err)
+		}
+		if repo.system {
+			shared, sharedErr := readSystemIndex(systemIndex, key)
+			switch {
+			case sharedErr == nil && (errors.Is(err, os.ErrNotExist) || shared.Serial > idx.Serial):
+				idx, err = shared, nil
+			case errors.Is(err, os.ErrNotExist):
+				return systemIndexError(sharedErr)
+			}
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return errors.New(indexHint(false))
+		}
 	}
 	found := false
 	var last string
@@ -450,49 +508,75 @@ func installFromRepository(ctx context.Context, root *os.Root, db *database, tx 
 	if _, exists := db.Packages[name]; exists {
 		return 0, 0, fmt.Errorf("%s is already installed (upgrades are pending)", name)
 	}
-	ui.step("Verifying repository signature", "", nil)
-	_, key, cache, err := localRepository(native)
+	repo, key, cache, err := localRepository(native)
 	if err != nil {
 		return 0, 0, err
 	}
-	raw, err := readBoundedFile(cache, maxIndex)
-	if err != nil {
-		return 0, 0, fmt.Errorf("cached index (run spk sync): %w", err)
-	}
-	idx, err := verifyIndex(raw, key)
-	if err != nil {
-		return 0, 0, err
+	var idx index
+	if native {
+		ui.step("Verifying repository signature", "", nil)
+		idx, err = readSystemIndex(cache, key)
+		if errors.Is(err, os.ErrNotExist) {
+			ui.step("Fetching repository index", "", nil)
+			raw, fetchErr := downloadIndex(ctx, repo.URL)
+			if fetchErr == nil {
+				ui.step("Verifying repository signature", "", nil)
+				fetchErr = cacheIndex(ctx, cache, key, raw, ui)
+			}
+			if fetchErr != nil {
+				return 0, 0, fmt.Errorf("system repository index is missing and could not be fetched; run: sudo spk sync: %w", fetchErr)
+			}
+			idx, err = readSystemIndex(cache, key)
+		}
+		if err != nil {
+			return 0, 0, systemIndexError(err)
+		}
+	} else {
+		ui.step("Verifying repository signature", "", nil)
+		raw, err := readBoundedFile(cache, maxIndex)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, errors.New(indexHint(repo.system))
+		}
+		if err != nil {
+			return 0, 0, fmt.Errorf("cached index: %w", err)
+		}
+		idx, err = verifyIndex(raw, key)
+		if err != nil {
+			return 0, 0, err
+		}
 	}
 	ui.step("Resolving dependencies", "", nil)
 	packages, err := resolve(idx.Records, db.Packages, name)
 	if err != nil {
 		return 0, 0, err
 	}
-	ui.packageLine(packages[len(packages)-1].metadata, false)
+	ui.line("Installing " + name)
 	for _, r := range packages[:len(packages)-1] {
 		ui.packageLine(r.metadata, true)
 	}
-	ui.line("Repository signature verified")
+	ui.packageLine(packages[len(packages)-1].metadata, false)
 	var downloaded, size int64
 	for i, r := range packages {
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
 		}
-		detail := fmt.Sprintf("%d/%d %s", i+1, len(packages), r.Name)
-		ui.step("Checking package cache", detail, nil)
+		detail := r.Name
+		if len(packages) > 1 {
+			detail = fmt.Sprintf("%s (%d/%d)", r.Name, i+1, len(packages))
+		}
+		ui.step("Downloading", detail, nil)
 		archive, n, err := cachePackage(ctx, filepath.Join(filepath.Dir(cache), "packages"), r, ui, detail, downloaded)
 		if err != nil {
 			return 0, 0, fmt.Errorf("%s: %w", r.Name, err)
 		}
 		downloaded += n
-		ui.step("Verifying and extracting", detail, nil)
+		ui.step("Verifying package", detail, nil)
 		m, err := planInstall(ctx, root, db, tx, archive, &r)
 		if err != nil {
 			return 0, 0, fmt.Errorf("%s: %w", r.Name, err)
 		}
 		size += m.InstalledSize
 	}
-	ui.line("Total downloaded  " + byteSize(downloaded))
 	return len(packages), size, nil
 }
 

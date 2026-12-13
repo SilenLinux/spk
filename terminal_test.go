@@ -23,10 +23,10 @@ func TestProgressDisplay(t *testing.T) {
 		want      []string
 		forbidden string
 	}{
-		{"unicode", 80, true, 100, []string{"✦", "50%", "━━", "150 B"}, ""},
-		{"ascii", 80, false, 100, []string{"-*-", "50%", "=====", "150 B"}, "✦"},
-		{"unknown", 80, true, -1, []string{"✦", "150 B"}, "%"},
-		{"narrow", 12, false, 100, []string{"-*- Downloa"}, "%"},
+		{"unicode", 80, true, 100, []string{"⠋", "50%", "━━", "150 B"}, ""},
+		{"ascii", 80, false, 100, []string{"|", "50%", "=====", "150 B"}, "✦"},
+		{"unknown", 80, true, -1, []string{"⠋", "150 B"}, "%"},
+		{"narrow", 12, false, 100, []string{"| Downloa"}, "%"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var output bytes.Buffer

@@ -102,6 +102,17 @@ func TestVersionOrder(t *testing.T) {
 	}
 }
 
+func TestRepositoryIndexHints(t *testing.T) {
+	if hint := indexHint(true); !strings.Contains(hint, "sudo spk sync") {
+		t.Fatalf("system hint does not name sudo spk sync: %q", hint)
+	}
+	for _, err := range []error{os.ErrNotExist, os.ErrPermission} {
+		if hint := systemIndexError(err).Error(); !strings.Contains(hint, "sudo spk sync") {
+			t.Fatalf("system index error does not name sudo spk sync: %q", hint)
+		}
+	}
+}
+
 func TestRepositoryInstall(t *testing.T) {
 	key, secret, err := ed25519.GenerateKey(nil)
 	if err != nil {

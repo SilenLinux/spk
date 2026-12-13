@@ -84,7 +84,6 @@ func (t *terminal) start() {
 	if !t.animate {
 		return
 	}
-	fmt.Fprintln(t.status, t.paint("94", "spk / pulsar"))
 	t.stop, t.done = make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(t.done)
@@ -156,9 +155,9 @@ func (t *terminal) line(value string) {
 }
 
 func (t *terminal) draw() {
-	frames := []string{"-*-", "\\*\\", "|*|", "/*/"}
+	frames := []string{"|", "/", "-", "\\"}
 	if t.unicode {
-		frames = []string{"─✦─", "╲✦╲", "│✦│", "╱✦╱"}
+		frames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 	}
 	suffix := ""
 	width := t.columns() - 1
@@ -198,7 +197,7 @@ func (t *terminal) draw() {
 	if len(line) > width-4 {
 		line = line[:width-4]
 	}
-	fmt.Fprint(t.status, "\r\x1b[2K", t.paint("94", frames[t.frame%len(frames)]), " ", string(line))
+	fmt.Fprint(t.status, "\r\x1b[2K", t.paint("34", frames[t.frame%len(frames)]), " ", string(line))
 }
 
 func byteSize(n int64) string {
@@ -232,6 +231,6 @@ func (t *terminal) completion(message string) {
 		if t.unicode {
 			mark = "✓"
 		}
-		fmt.Fprintln(t.status, t.paint("94", mark)+" "+message)
+		fmt.Fprintln(t.status, t.paint("32", mark)+" "+message)
 	}
 }
