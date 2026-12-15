@@ -259,6 +259,19 @@ func runRecipe(ctx context.Context, directory, image string, official bool) (str
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
+	if cache := os.Getenv("SPK_SOURCE_CACHE"); cache != "" {
+		cache, err = filepath.Abs(cache)
+		if err != nil {
+			return "", err
+		}
+		if strings.ContainsAny(cache, ":\n") {
+			return "", errors.New("source cache path cannot contain colons or newlines")
+		}
+		if info, err := os.Stat(cache); err != nil || !info.IsDir() {
+			return "", errors.New("SPK_SOURCE_CACHE must point to an existing directory")
+		}
+		args = append(args, "-v", cache+":/inputs/cache:ro,nosuid,nodev,noexec")
+	}
 	if !official {
 		args = append(args, "--network=none")
 	}
@@ -324,6 +337,9 @@ func runRecipe(ctx context.Context, directory, image string, official bool) (str
 	if err != nil {
 		return "", fmt.Errorf("could not package staged files: %w (see %s)", err, log.Name())
 	}
+	if os.Getenv("SPK_KEEP_BUILD_LOG") == "1" {
+		return name, nil
+	}
 	return name, os.Remove(log.Name())
 }
 
@@ -361,9 +377,23 @@ fi
 ((${#source[@]} == ${#sha256sums[@]}))
 for i in "${!source[@]}"; do
     [[ ${source[i]} == https://* && ${sha256sums[i]} =~ ^[a-f0-9]{64}$ ]]
-    curl -fsSL --connect-timeout 30 --max-time 1800 --proto '=https' --proto-redir '=https' -- "${source[i]}" > "/work/source.$i"
-    printf '%s  %s\n' "${sha256sums[i]}" "/work/source.$i" | sha256sum -c -
-    tar -xf "/work/source.$i" --no-same-owner --no-same-permissions -C "$srcdir"
+    archive="/work/source.$i"
+    cached="/inputs/cache/${sha256sums[i]}"
+    if [[ -f $cached && ! -L $cached ]]; then
+        cp -- "$cached" "$archive"
+    else
+        curl -fsSL --connect-timeout 30 --max-time 1800 --retry 4 --retry-max-time 3600 \
+            --proto '=https' --proto-redir '=https' --output "$archive" -- "${source[i]}"
+    fi
+    printf '%s  %s\n' "${sha256sums[i]}" "$archive" | sha256sum -c -
+    case "${source[i]}" in
+        *.zip)
+            bsdtar -xf "$archive" --no-same-owner --no-same-permissions -C "$srcdir"
+            ;;
+        *)
+            tar -xf "$archive" --no-same-owner --no-same-permissions -C "$srcdir"
+            ;;
+    esac
 done
 printf '%s\0' "$name" "$version" "$release" "$arch" "$description" "$license" \
     "${upstream_url:-}" "${depends[*]}" "${makedepends[*]}" > /result/metadata

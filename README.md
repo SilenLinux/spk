@@ -47,7 +47,11 @@ For a recipe build, set `SPK_BUILD_IMAGE` to the verified digest of
 `ghcr.io/silenlinux/build` and run `spk build` next to `SPKBUILD`.
 It runs the recipe as a regular user inside rootless Podman and writes a
 verified binary package in the recipe directory. On failure it keeps a
-build log there. The image must contain the recipe's dependencies. SPK checks
+build log there. Set `SPK_KEEP_BUILD_LOG=1` to keep successful logs as well.
+Set `SPK_SOURCE_CACHE` to a directory of source archives named by their
+SHA-256 digests to reuse downloads. SPK mounts the cache read-only and
+verifies each archive against the recipe before unpacking it.
+The image must contain the recipe's dependencies. SPK checks
 them against `/usr/share/spk/build-packages` before compiling. The official
 image and automatic build dependency provisioning are still in development.
 

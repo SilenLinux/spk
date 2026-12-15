@@ -1,7 +1,10 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -125,4 +128,49 @@ package() {
 	if raw, err := os.ReadFile(filepath.Join(target, "usr/bin/hello")); err != nil || string(raw) != "#!/bin/sh\necho hello\n" {
 		t.Fatalf("installed file = %q: %v", raw, err)
 	}
+
+	t.Run("verified source cache", func(t *testing.T) {
+		work, cache := t.TempDir(), t.TempDir()
+		t.Setenv("SPK_SOURCE_CACHE", cache)
+		t.Setenv("SPK_KEEP_BUILD_LOG", "1")
+		var archive bytes.Buffer
+		writer := tar.NewWriter(&archive)
+		data := []byte("#!/bin/sh\necho hello\n")
+		if err := writer.WriteHeader(&tar.Header{Name: "hello", Mode: 0644, Size: int64(len(data))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		digest := fmt.Sprintf("%x", sha256.Sum256(archive.Bytes()))
+		source := filepath.Join(cache, digest)
+		if err := os.WriteFile(source, archive.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cachedRecipe := bytes.Replace([]byte(recipe), []byte("local_source=src"), []byte(
+			"source=(https://example.invalid/hello.tar)\nsha256sums=("+digest+")"), 1)
+		if err := os.WriteFile(filepath.Join(work, "SPKBUILD"), cachedRecipe, 0644); err != nil {
+			t.Fatal(err)
+		}
+		built, err := runRecipe(t.Context(), work, image, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logs, err := filepath.Glob(filepath.Join(work, "spk-build-*.log"))
+		if err != nil || len(logs) != 1 {
+			t.Fatalf("expected one successful build log, got %v: %v", logs, err)
+		}
+		if err := os.Remove(built); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(source, []byte("different archive"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runRecipe(t.Context(), work, image, false); err == nil {
+			t.Fatal("build accepted a source cache entry with the wrong checksum")
+		}
+	})
 }
