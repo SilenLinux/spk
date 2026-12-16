@@ -571,9 +571,9 @@ func installFromRepository(ctx context.Context, root *os.Root, db *database, tx 
 		idx, err = readSystemIndex(cache, key)
 		if errors.Is(err, os.ErrNotExist) {
 			ui.step("Fetching repository index", repo.branch, nil)
-			raw, err := downloadIndex(ctx, repo.URL)
-			if err != nil {
-				return 0, 0, err
+			raw, fetchErr := downloadIndex(ctx, repo.URL)
+			if fetchErr != nil {
+				return 0, 0, fetchErr
 			}
 			if err := cacheIndex(ctx, cache, key, raw, ui); err != nil {
 				return 0, 0, err
