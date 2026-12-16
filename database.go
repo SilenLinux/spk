@@ -25,6 +25,7 @@ const (
 
 type installedPackage struct {
 	Metadata metadata
+	SHA256   string `json:",omitempty"`
 	Files    map[string]installedFile
 }
 
@@ -43,6 +44,8 @@ type transaction struct {
 	Install    bool
 	Files      []string
 	Dirs       []string
+	Replaced   map[int]bool `json:",omitempty"`
+	Keep       map[int]bool `json:",omitempty"`
 }
 
 func trustedDir(root *os.Root, name string) error {
@@ -229,7 +232,7 @@ func ownedPath(name string) bool {
 		strings.HasPrefix(name, "boot/")) && name != "etc/spk" && !strings.HasPrefix(name, "etc/spk/")
 }
 
-func targetCommand(ctx context.Context, target, command, argument string, ui *terminal) error {
+func targetCommand(ctx context.Context, target, command, argument string, ui *terminal, overrides ...string) error {
 	if command != "ls" {
 		ui.start()
 		defer ui.finish()
@@ -300,7 +303,7 @@ func targetCommand(ctx context.Context, target, command, argument string, ui *te
 	if err := root.Mkdir(txDir, 0700); err != nil {
 		return err
 	}
-	tx := transaction{Generation: db.Generation + 1, Install: command == "get"}
+	tx := transaction{Generation: db.Generation + 1, Install: command == "get" || command == "update"}
 	var operationErr error
 	var installed int
 	var size int64
@@ -314,7 +317,7 @@ func targetCommand(ctx context.Context, target, command, argument string, ui *te
 				installed, size = 1, m.InstalledSize
 			}
 		} else {
-			installed, size, operationErr = installFromRepository(ctx, root, &db, &tx, argument, native, ui)
+			installed, size, operationErr = installFromRepository(ctx, root, &db, &tx, argument, native, ui, overrides...)
 		}
 	} else {
 		ui.step("Checking removal", argument, nil)
@@ -323,9 +326,9 @@ func targetCommand(ctx context.Context, target, command, argument string, ui *te
 	if operationErr == nil {
 		operationErr = ctx.Err()
 	}
-	if operationErr == nil {
+	if operationErr == nil && (command != "update" || installed > 0) {
 		progress := &progressCount{files: true}
-		progress.total.Store(int64(len(tx.Files)))
+		progress.total.Store(int64(len(tx.Files) - len(tx.Keep)))
 		if tx.Install {
 			ui.line("Installed size  " + byteSize(size))
 			ui.step("Installing files", "", progress)
@@ -347,6 +350,8 @@ func targetCommand(ctx context.Context, target, command, argument string, ui *te
 	}
 	ui.clear()
 	switch {
+	case command == "update" && installed == 0:
+		ui.completion("No upgrades available.")
 	case tx.Install && installed == 1:
 		ui.completion(fmt.Sprintf("Installed 1 package (%s)", byteSize(size)))
 	case tx.Install:
@@ -373,6 +378,7 @@ func planInstall(ctx context.Context, root *os.Root, db *database, tx *transacti
 	if !inputInfo.Mode().IsRegular() {
 		return metadata{}, errors.New("local package must be a regular file")
 	}
+	start := len(tx.Files)
 	members := map[string]installedFile{}
 	dirs := map[string]bool{}
 	hash := sha256.New()
@@ -429,8 +435,9 @@ func planInstall(ctx context.Context, root *os.Root, db *database, tx *transacti
 		fmt.Sprintf("%x", hash.Sum(nil)) != expected.SHA256 {
 		return metadata{}, fmt.Errorf("package %q does not match the signed index", expected.Name)
 	}
-	if _, exists := db.Packages[m.Name]; exists {
-		return metadata{}, fmt.Errorf("%s is already installed (upgrades are pending)", m.Name)
+	old, upgrading := db.Packages[m.Name]
+	if upgrading && (expected == nil || comparePackage(m, old.Metadata) <= 0) {
+		return metadata{}, fmt.Errorf("%s is already installed", m.Name)
 	}
 	for _, dep := range m.Depends {
 		if _, exists := db.Packages[dep]; !exists {
@@ -461,23 +468,128 @@ func planInstall(ctx context.Context, root *os.Root, db *database, tx *transacti
 		}
 	}
 	slices.Sort(tx.Dirs)
-	for _, p := range db.Packages {
+	for other, p := range db.Packages {
 		for name := range p.Files {
-			if _, conflict := members[name]; conflict || dirs[name] {
-				return metadata{}, fmt.Errorf("%q is owned by %s", name, p.Metadata.Name)
+			_, conflict := members[name]
+			if dirs[name] || (conflict && other != m.Name) {
+				return metadata{}, fmt.Errorf("%q is owned by %s", name, other)
 			}
 		}
 	}
-	for _, name := range tx.Files {
-		if _, err := root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
-			if err != nil {
-				return metadata{}, err
-			}
-			return metadata{}, fmt.Errorf("existing file at %q", name)
+	for i := start; i < len(tx.Files); i++ {
+		name := tx.Files[i]
+		oldFile, owned := old.Files[name]
+		if err := prepareReplacement(root, tx, i, name, owned, oldFile, members[name], false); err != nil {
+			return metadata{}, err
 		}
 	}
-	db.Packages[m.Name] = installedPackage{Metadata: m, Files: members}
+	for name, oldFile := range old.Files {
+		if _, retained := members[name]; retained {
+			continue
+		}
+		if err := prepareReplacement(root, tx, len(tx.Files), name, true, oldFile, installedFile{}, true); err != nil {
+			return metadata{}, err
+		}
+	}
+	db.Packages[m.Name] = installedPackage{Metadata: m, Files: members, SHA256: fmt.Sprintf("%x", hash.Sum(nil))}
 	return m, nil
+}
+
+func prepareReplacement(root *os.Root, tx *transaction, i int, name string, owned bool, old, next installedFile, remove bool) error {
+	if !ownedPath(name) {
+		return fmt.Errorf("invalid owned path %q", name)
+	}
+	if err := trustedParents(root, name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !owned || (!info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0) {
+		return fmt.Errorf("existing file at %q", name)
+	}
+	if strings.HasPrefix(name, "etc/") {
+		current, err := fingerprint(root, name, info.Mode())
+		if err != nil {
+			return err
+		}
+		if current != old {
+			if remove {
+				return nil
+			}
+			if old == next {
+				if tx.Keep == nil {
+					tx.Keep = map[int]bool{}
+				}
+				tx.Keep[i] = true
+				return nil
+			}
+			return fmt.Errorf("local configuration %q has changed; back it up and reconcile it before upgrading", name)
+		}
+	}
+	if !remove && info.Mode().IsRegular() && next.Mode&uint32(os.ModeSymlink) == 0 {
+		privileged := info.Mode() & (os.ModeSetuid | os.ModeSetgid)
+		if privileged != 0 && info.Sys().(*syscall.Stat_t).Uid == 0 && os.Geteuid() == 0 {
+			if err := root.Chmod(txEntry(i), os.FileMode(next.Mode)|privileged); err != nil {
+				return err
+			}
+		}
+	}
+	if err := root.Link(name, txBackup(i)); err != nil {
+		return err
+	}
+	if tx.Replaced == nil {
+		tx.Replaced = map[int]bool{}
+	}
+	tx.Replaced[i] = remove
+	if remove {
+		tx.Files = append(tx.Files, name)
+	}
+	return nil
+}
+
+func txBackup(i int) string {
+	return fmt.Sprintf("%s/old-%d", txDir, i)
+}
+
+func replaceFile(root *os.Root, source, target string) error {
+	tmp := txDir + "/replacement"
+	if err := root.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := root.Link(source, tmp); err != nil {
+		return err
+	}
+	return root.Rename(tmp, target)
+}
+
+func recoverReplacement(root *os.Root, i int, name string, removed bool) error {
+	old, err := root.Lstat(txBackup(i))
+	if err != nil {
+		return err
+	}
+	current, err := root.Lstat(name)
+	switch {
+	case errors.Is(err, os.ErrNotExist) && removed:
+		return root.Link(txBackup(i), name)
+	case err != nil:
+		return err
+	case os.SameFile(old, current):
+		return nil
+	case !removed:
+		next, err := root.Lstat(txEntry(i))
+		if err != nil {
+			return err
+		}
+		if os.SameFile(next, current) {
+			return replaceFile(root, txBackup(i), name)
+		}
+	}
+	return fmt.Errorf("conflicting file at %q during upgrade recovery", name)
 }
 
 func planRemove(ctx context.Context, root *os.Root, db *database, tx *transaction, name string) error {
@@ -595,8 +707,31 @@ func commitTransaction(root *os.Root, db *database, tx transaction, progress *pr
 		}
 	}
 	for i, name := range tx.Files {
+		if tx.Keep[i] {
+			continue
+		}
 		entry := txEntry(i)
-		if tx.Install {
+		if remove, replaced := tx.Replaced[i]; replaced {
+			current, err := root.Lstat(name)
+			if err != nil {
+				return err
+			}
+			old, err := root.Lstat(txBackup(i))
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(current, old) {
+				return fmt.Errorf("%q changed during upgrade", name)
+			}
+			if remove {
+				err = root.Remove(name)
+			} else {
+				err = replaceFile(root, entry, name)
+			}
+			if err != nil {
+				return err
+			}
+		} else if tx.Install {
 			if err := root.Link(entry, name); err != nil {
 				return err
 			}
@@ -638,8 +773,23 @@ func recoverTransaction(root *os.Root, generation uint64) error {
 			return errors.New("transaction does not match installed database generation")
 		}
 		for i, name := range tx.Files {
+			if tx.Keep[i] {
+				continue
+			}
 			if !ownedPath(name) {
 				return fmt.Errorf("invalid transaction path %q", name)
+			}
+			if removed, replaced := tx.Replaced[i]; replaced {
+				if err := trustedParents(root, name); err != nil {
+					return err
+				}
+				if err := recoverReplacement(root, i, name, removed); err != nil {
+					return err
+				}
+				if err := syncDir(root, path.Dir(name)); err != nil {
+					return err
+				}
+				continue
 			}
 			entry := txEntry(i)
 			staged, err := root.Lstat(entry)

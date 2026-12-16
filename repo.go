@@ -30,11 +30,21 @@ const (
 )
 
 const systemIndex = "/var/cache/spk/index.signed"
+const systemTestingIndex = "/var/cache/spk/testing-index.signed"
+
+func indexBranch(name string) string {
+	if filepath.Base(name) == "testing-index.signed" {
+		return "testing"
+	}
+	return "main"
+}
 
 type repository struct {
-	system    bool
-	URL       string `toml:"url"`
-	PublicKey string `toml:"public_key"`
+	system     bool
+	branch     string
+	TestingURL string `toml:"testing_url"`
+	URL        string `toml:"url"`
+	PublicKey  string `toml:"public_key"`
 }
 
 func indexHint(system bool) string {
@@ -52,6 +62,7 @@ type record struct {
 }
 
 type index struct {
+	Branch  string
 	Serial  uint64
 	Records []record
 }
@@ -179,10 +190,17 @@ func verifyIndex(raw, key []byte) (index, error) {
 		return result, errors.New("invalid repository signature")
 	}
 	header, records, ok := bytes.Cut(signed, []byte("\n"))
-	serial, err := strconv.ParseUint(strings.TrimPrefix(string(header), "SPK1 "), 10, 64)
-	if !ok || err != nil || serial == 0 || string(header) != fmt.Sprintf("SPK1 %d", serial) {
+	branch := "main"
+	prefix := "SPK1 "
+	if bytes.HasPrefix(header, []byte("SPK2 testing ")) {
+		branch = "testing"
+		prefix = "SPK2 testing "
+	}
+	serial, err := strconv.ParseUint(strings.TrimPrefix(string(header), prefix), 10, 64)
+	if !ok || err != nil || serial == 0 || string(header) != fmt.Sprintf("%s%d", prefix, serial) {
 		return result, errors.New("invalid repository index header")
 	}
+	result.Branch = branch
 	result.Serial = serial
 	result.Records, err = parseIndex(records)
 	return result, err
@@ -205,8 +223,9 @@ func readBoundedFile(name string, limit int64) ([]byte, error) {
 	return readLimited(f, limit)
 }
 
-func localRepository(native bool) (repository, []byte, string, error) {
+func localRepository(native bool, overrides ...string) (repository, []byte, string, error) {
 	var repo repository
+	branch := "main"
 	var indexPath string
 	var raw []byte
 	var err error
@@ -231,6 +250,10 @@ func localRepository(native bool) (repository, []byte, string, error) {
 			return repo, nil, "", err
 		}
 		repo.system = true
+		branch, err = activeBranch(root)
+		if err != nil {
+			return repo, nil, "", err
+		}
 	} else {
 		config, err := os.UserConfigDir()
 		if err != nil {
@@ -242,13 +265,15 @@ func localRepository(native bool) (repository, []byte, string, error) {
 		}
 		name := filepath.Join(config, "spk", "repository.toml")
 		indexPath = filepath.Join(dir, "spk", "index.signed")
-		raw, err = readBoundedFile(name, maxMetadata)
-		if errors.Is(err, os.ErrNotExist) {
-			if root, rootErr := openIndependentRoot(); rootErr == nil {
-				defer root.Close()
+		if root, rootErr := openIndependentRoot(); rootErr == nil {
+			defer root.Close()
+			repo.system = true
+			branch, err = activeBranch(root)
+			if err == nil {
 				raw, err = readSystemRepository(root)
-				repo.system = true
 			}
+		} else {
+			raw, err = readBoundedFile(name, maxMetadata)
 		}
 		if err != nil {
 			return repo, nil, "", fmt.Errorf("repository configuration: %w", err)
@@ -260,6 +285,23 @@ func localRepository(native bool) (repository, []byte, string, error) {
 	key, err := hex.DecodeString(repo.PublicKey)
 	if err != nil || len(key) != ed25519.PublicKeySize || !httpsURL(repo.URL) {
 		return repo, nil, "", errors.New("repository needs an HTTPS url and a hex Ed25519 public_key")
+	}
+	if len(overrides) != 0 && overrides[0] != "" {
+		branch = overrides[0]
+	}
+	if err := validateBranch(branch); err != nil {
+		return repo, nil, "", err
+	}
+	repo.branch = branch
+	if branch == "testing" {
+		if repo.TestingURL == "" && repo.URL == officialMain {
+			repo.TestingURL = officialTesting
+		}
+		if !httpsURL(repo.TestingURL) {
+			return repo, nil, "", errors.New("testing branch needs an HTTPS testing_url")
+		}
+		repo.URL = repo.TestingURL
+		indexPath = filepath.Join(filepath.Dir(indexPath), "testing-index.signed")
 	}
 	return repo, key, indexPath, nil
 }
@@ -343,6 +385,9 @@ func cacheIndex(ctx context.Context, name string, key, raw []byte, ui *terminal)
 	if err != nil {
 		return err
 	}
+	if next.Branch != indexBranch(name) {
+		return fmt.Errorf("signed index is for %s, expected %s", next.Branch, indexBranch(name))
+	}
 	ui.step("Saving repository index", "", nil)
 	dir := filepath.Dir(name)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -356,7 +401,7 @@ func cacheIndex(ctx context.Context, name string, key, raw []byte, ui *terminal)
 	if err := lockExclusive(ctx, lock); err != nil {
 		return err
 	}
-	if name == systemIndex {
+	if name == systemIndex || name == systemTestingIndex {
 		if err := systemIndexFile(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -364,7 +409,7 @@ func cacheIndex(ctx context.Context, name string, key, raw []byte, ui *terminal)
 	previous, err := readBoundedFile(name, maxIndex)
 	switch {
 	case err == nil:
-		current, err := verifyIndex(previous, key)
+		current, err := verifyIndexForBranch(previous, key, indexBranch(name))
 		if err != nil {
 			return fmt.Errorf("cached index: %w", err)
 		}
@@ -382,7 +427,7 @@ func cacheIndex(ctx context.Context, name string, key, raw []byte, ui *terminal)
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if name == systemIndex {
+	if name == systemIndex || name == systemTestingIndex {
 		if err := os.Chmod(dir, 0711); err != nil {
 			tmp.Close()
 			return err
@@ -413,7 +458,15 @@ func readIndex(name string, key []byte) (index, error) {
 	if err != nil {
 		return index{}, err
 	}
-	return verifyIndex(raw, key)
+	return verifyIndexForBranch(raw, key, indexBranch(name))
+}
+
+func verifyIndexForBranch(raw, key []byte, branch string) (index, error) {
+	idx, err := verifyIndex(raw, key)
+	if err == nil && idx.Branch != branch {
+		err = fmt.Errorf("signed index is for %s, expected %s", idx.Branch, branch)
+	}
+	return idx, err
 }
 
 func queryRepository(ctx context.Context, command, term string, ui *terminal) error {
@@ -431,6 +484,9 @@ func queryRepository(ctx context.Context, command, term string, ui *terminal) er
 	if err != nil {
 		return err
 	}
+	if command == "sync" && repo.system && !native {
+		return errors.New("system repository sync requires root; run: sudo spk sync")
+	}
 	if command == "sync" {
 		raw, err := downloadIndex(ctx, repo.URL)
 		if err != nil {
@@ -441,9 +497,9 @@ func queryRepository(ctx context.Context, command, term string, ui *terminal) er
 		}
 		ui.clear()
 		if native {
-			ui.completion("System repository synchronized.")
+			ui.completion("System repository synchronized (" + repo.branch + ").")
 		} else {
-			ui.completion("User repository synchronized.")
+			ui.completion("User repository synchronized (" + repo.branch + ").")
 		}
 		return nil
 	}
@@ -459,7 +515,7 @@ func queryRepository(ctx context.Context, command, term string, ui *terminal) er
 			return fmt.Errorf("cached index: %w", err)
 		}
 		if repo.system {
-			shared, sharedErr := readSystemIndex(systemIndex, key)
+			shared, sharedErr := readSystemIndex(filepath.Join(filepath.Dir(systemIndex), filepath.Base(name)), key)
 			switch {
 			case sharedErr == nil && (errors.Is(err, os.ErrNotExist) || shared.Serial > idx.Serial):
 				idx, err = shared, nil
@@ -483,8 +539,8 @@ func queryRepository(ctx context.Context, command, term string, ui *terminal) er
 			if r.Name != term {
 				continue
 			}
-			_, err = fmt.Fprintf(ui.out, "%s %s-%d %s\nDepends: %s\nFile: %s\nSHA256: %s\n",
-				ui.paint("94", r.Name), r.Version, r.Release, r.Architecture, strings.Join(r.Depends, " "), r.Filename, r.SHA256)
+			_, err = fmt.Fprintf(ui.out, "%s %s-%d %s\nBranch: %s\nDepends: %s\nFile: %s\nSHA256: %s\n",
+				ui.paint("94", r.Name), r.Version, r.Release, r.Architecture, repo.branch, strings.Join(r.Depends, " "), r.Filename, r.SHA256)
 			return err
 		case "search", "ls":
 			if strings.Contains(r.Name, term) {
@@ -501,60 +557,56 @@ func queryRepository(ctx context.Context, command, term string, ui *terminal) er
 	return nil
 }
 
-func installFromRepository(ctx context.Context, root *os.Root, db *database, tx *transaction, name string, native bool, ui *terminal) (int, int64, error) {
-	if !packageName.MatchString(name) {
+func installFromRepository(ctx context.Context, root *os.Root, db *database, tx *transaction, name string, native bool, ui *terminal, overrides ...string) (int, int64, error) {
+	if name != "" && !packageName.MatchString(name) {
 		return 0, 0, fmt.Errorf("invalid package name %q", name)
 	}
-	if _, exists := db.Packages[name]; exists {
-		return 0, 0, fmt.Errorf("%s is already installed (upgrades are pending)", name)
-	}
-	repo, key, cache, err := localRepository(native)
+	repo, key, cache, err := localRepository(native, overrides...)
 	if err != nil {
 		return 0, 0, err
 	}
+	ui.step("Verifying repository signature", repo.branch, nil)
 	var idx index
 	if native {
-		ui.step("Verifying repository signature", "", nil)
 		idx, err = readSystemIndex(cache, key)
 		if errors.Is(err, os.ErrNotExist) {
-			ui.step("Fetching repository index", "", nil)
-			raw, fetchErr := downloadIndex(ctx, repo.URL)
-			if fetchErr == nil {
-				ui.step("Verifying repository signature", "", nil)
-				fetchErr = cacheIndex(ctx, cache, key, raw, ui)
+			ui.step("Fetching repository index", repo.branch, nil)
+			raw, err := downloadIndex(ctx, repo.URL)
+			if err != nil {
+				return 0, 0, err
 			}
-			if fetchErr != nil {
-				return 0, 0, fmt.Errorf("system repository index is missing and could not be fetched; run: sudo spk sync: %w", fetchErr)
+			if err := cacheIndex(ctx, cache, key, raw, ui); err != nil {
+				return 0, 0, err
 			}
 			idx, err = readSystemIndex(cache, key)
 		}
-		if err != nil {
-			return 0, 0, systemIndexError(err)
-		}
 	} else {
-		ui.step("Verifying repository signature", "", nil)
-		raw, err := readBoundedFile(cache, maxIndex)
+		idx, err = readIndex(cache, key)
+	}
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, 0, errors.New(indexHint(repo.system))
 		}
-		if err != nil {
-			return 0, 0, fmt.Errorf("cached index: %w", err)
-		}
-		idx, err = verifyIndex(raw, key)
-		if err != nil {
-			return 0, 0, err
+		return 0, 0, fmt.Errorf("cached %s index: %w", repo.branch, err)
+	}
+	if name == "" {
+		if linux, installed := db.Packages["linux"]; installed {
+			if available, ok := newestRecords(idx.Records)["linux"]; ok && comparePackage(available.metadata, linux.Metadata) > 0 {
+				ui.line("Kernel update held. The installed boot files require a coordinated update.")
+			}
 		}
 	}
-	ui.step("Resolving dependencies", "", nil)
-	packages, err := resolve(idx.Records, db.Packages, name)
+	ui.step("Resolving dependencies", repo.branch, nil)
+	packages, err := resolveChanges(idx.Records, db.Packages, name)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, fmt.Errorf("%s branch: %w", repo.branch, err)
 	}
-	ui.line("Installing " + name)
-	for _, r := range packages[:len(packages)-1] {
-		ui.packageLine(r.metadata, true)
+	if name != "" && len(packages) == 0 {
+		return 0, 0, fmt.Errorf("%s is already installed", name)
 	}
-	ui.packageLine(packages[len(packages)-1].metadata, false)
+	for _, r := range packages {
+		ui.packageLine(r.metadata, name != "" && r.Name != name)
+	}
 	var downloaded, size int64
 	for i, r := range packages {
 		if err := ctx.Err(); err != nil {
@@ -580,40 +632,105 @@ func installFromRepository(ctx context.Context, root *os.Root, db *database, tx 
 	return len(packages), size, nil
 }
 
-func resolve(records []record, installed map[string]installedPackage, name string) ([]record, error) {
+func comparePackage(a, b metadata) int {
+	if order := compareVersion(a.Version, b.Version); order != 0 {
+		return order
+	}
+	return cmp.Compare(a.Release, b.Release)
+}
+
+func newestRecords(records []record) map[string]record {
 	latest := map[string]record{}
 	for _, r := range records {
-		if _, exists := latest[r.Name]; !exists {
+		if previous, exists := latest[r.Name]; !exists || comparePackage(r.metadata, previous.metadata) > 0 {
 			latest[r.Name] = r
 		}
 	}
+	return latest
+}
+
+func resolveChanges(records []record, installed map[string]installedPackage, name string) ([]record, error) {
+	latest := newestRecords(records)
+	var targets []string
+	if name != "" {
+		targets = append(targets, name)
+	} else {
+		for name, current := range installed {
+			if r, ok := latest[name]; name != "linux" && ok && comparePackage(r.metadata, current.Metadata) > 0 {
+				targets = append(targets, name)
+			}
+		}
+		slices.Sort(targets)
+	}
+
 	var result []record
 	const visiting, done = 1, 2
 	seen := map[string]int{}
+	changed := map[string]bool{}
 	var visit func(string) error
 	visit = func(name string) error {
-		if _, exists := installed[name]; exists || seen[name] == done {
+		switch seen[name] {
+		case visiting:
+			return fmt.Errorf("dependency cycle involving %q", name)
+		case done:
 			return nil
 		}
-		if seen[name] == visiting {
-			return fmt.Errorf("dependency cycle involving %q", name)
-		}
-		r, exists := latest[name]
-		if !exists {
-			return fmt.Errorf("package %q is missing from the index", name)
+		r, inBranch := latest[name]
+		if !inBranch {
+			return fmt.Errorf("%q is missing from this branch", name)
 		}
 		seen[name] = visiting
+		needsInstallation := true
+		if current, exists := installed[name]; exists {
+			order := comparePackage(r.metadata, current.Metadata)
+			if order < 0 {
+				return fmt.Errorf("%s %s-%d is newer than %s-%d in this branch; automatic downgrades are disabled",
+					name, current.Metadata.Version, current.Metadata.Release, r.Version, r.Release)
+			}
+			if order > 0 && name == "linux" {
+				return errors.New("linux requires a coordinated bootloader and initramfs update")
+			}
+			if order == 0 {
+				if current.Metadata.filename() != r.Filename || (current.SHA256 != "" && current.SHA256 != r.SHA256) ||
+					!slices.Equal(current.Metadata.Depends, r.Depends) {
+					return fmt.Errorf("installed %s conflicts with the package identity in this branch", name)
+				}
+				needsInstallation = false
+			}
+		}
 		for _, dep := range r.Depends {
 			if err := visit(dep); err != nil {
-				return err
+				return fmt.Errorf("%s needs %w", name, err)
 			}
 		}
 		seen[name] = done
-		result = append(result, r)
+		if needsInstallation {
+			result = append(result, r)
+			changed[name] = true
+		}
 		return nil
 	}
-	err := visit(name)
-	return result, err
+	for _, name := range targets {
+		if err := visit(name); err != nil {
+			return nil, err
+		}
+	}
+	for name, current := range installed {
+		if changed[name] {
+			continue
+		}
+		for _, dep := range current.Metadata.Depends {
+			if !changed[dep] {
+				continue
+			}
+			r, inBranch := latest[name]
+			if !inBranch || r.Filename != current.Metadata.filename() ||
+				(current.SHA256 != "" && current.SHA256 != r.SHA256) || !slices.Equal(r.Depends, current.Metadata.Depends) {
+				return nil, fmt.Errorf("upgrading %s would mix incompatible branches with installed dependent %s", dep, name)
+			}
+		}
+	}
+	return result, nil
 }
 
 func cachePackage(ctx context.Context, dir string, r record, ui *terminal, detail string, downloaded int64) (string, int64, error) {

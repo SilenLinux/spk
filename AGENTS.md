@@ -19,7 +19,7 @@ Keep spk simple and natural.
 - Tests should check behavior, not internals.
 - Never fake package, signature, index or install success.
 - Never source or `eval` a repository index. Parse it as literal data.
-- There is one official rolling repository. Don't add stable or testing channels.
+- The official rolling repository has main and testing branches. Bind signed metadata and rollback state to their branch.
 
 ## Git workflow
 

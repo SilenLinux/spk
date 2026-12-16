@@ -58,39 +58,105 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 		return errors.New("expected an Ed25519 signing key")
 	}
 	defer clear(key)
-	var records []record
-	seen := map[string]bool{}
-	if archives[0] == "--previous" {
-		if len(archives) < 3 {
-			return errors.New("--previous requires a signed index and new archives")
+	branch := "main"
+	var previous, mainIndex string
+	complete := false
+	for len(archives) > 0 && strings.HasPrefix(archives[0], "--") {
+		option := archives[0]
+		archives = archives[1:]
+		if option == "--complete" {
+			complete = true
+			continue
 		}
-		prior, err := readIndex(archives[1], key.Public().(ed25519.PublicKey))
+		if len(archives) == 0 {
+			return fmt.Errorf("%s requires an argument", option)
+		}
+		value := archives[0]
+		archives = archives[1:]
+		switch option {
+		case "--previous":
+			previous = value
+		case "--inherit-main":
+			mainIndex = value
+			branch = "testing"
+			complete = true
+		default:
+			return fmt.Errorf("unknown index option %s", option)
+		}
+	}
+	publicKey := key.Public().(ed25519.PublicKey)
+	var records []record
+	load := func(file, expectedBranch string) ([]record, error) {
+		raw, err := readBoundedFile(file, maxIndex)
+		if err != nil {
+			return nil, err
+		}
+		idx, err := verifyIndexForBranch(raw, publicKey, expectedBranch)
+		if err != nil {
+			return nil, err
+		}
+		if serial <= idx.Serial {
+			return nil, fmt.Errorf("repository serial must increase (%d is not higher than %s serial %d)", serial, expectedBranch, idx.Serial)
+		}
+		return idx.Records, nil
+	}
+	if mainIndex != "" {
+		records, err = load(mainIndex, "main")
+		if err != nil {
+			return fmt.Errorf("main index: %w", err)
+		}
+	}
+	if previous != "" {
+		prior, err := load(previous, branch)
 		if err != nil {
 			return fmt.Errorf("previous index: %w", err)
 		}
-		if serial <= prior.Serial {
-			return errors.New("repository serial must increase")
-		}
-		records = prior.Records
-		for _, r := range records {
-			seen[r.Filename] = true
-		}
-		archives = archives[2:]
+		records = append(records, prior...)
 	}
+	seen := map[string]string{}
+	for _, r := range records {
+		if digest, exists := seen[r.Filename]; exists && digest != r.SHA256 {
+			return fmt.Errorf("signed inventories disagree on archive %s", r.Filename)
+		}
+		seen[r.Filename] = r.SHA256
+	}
+	var additions []record
 	slices.Sort(archives)
 	for _, archive := range archives {
 		r, err := indexPackage(directory, archive)
 		if err != nil {
 			return fmt.Errorf("%s: %w", archive, err)
 		}
-		if seen[r.Filename] {
-			return fmt.Errorf("duplicate archive %q", r.Filename)
+		if digest, exists := seen[r.Filename]; exists {
+			if complete && digest == r.SHA256 {
+				continue
+			}
+			return fmt.Errorf("duplicate archive %q; use a new release for changed content", r.Filename)
 		}
-		seen[r.Filename] = true
-		records = append(records, r)
+		seen[r.Filename] = r.SHA256
+		additions = append(additions, r)
+	}
+	records = append(records, additions...)
+	if len(records) == 0 {
+		return errors.New("repository inventory is empty")
+	}
+	if complete {
+		latest := newestRecords(records)
+		records = records[:0]
+		for _, r := range latest {
+			records = append(records, r)
+		}
+		slices.SortFunc(records, func(a, b record) int { return strings.Compare(a.Name, b.Name) })
+		if err := validateInventory(records, latest); err != nil {
+			return err
+		}
 	}
 	var content bytes.Buffer
-	fmt.Fprintf(&content, "SPK1 %d\n", serial)
+	if branch == "testing" {
+		fmt.Fprintf(&content, "SPK2 testing %d\n", serial)
+	} else {
+		fmt.Fprintf(&content, "SPK1 %d\n", serial)
+	}
 	for i, r := range records {
 		if i != 0 {
 			content.WriteByte('\n')
@@ -101,7 +167,11 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 			return errors.New("repository index exceeds size limit")
 		}
 	}
-	for _, r := range records {
+	toVerify := records
+	if complete {
+		toVerify = additions
+	}
+	for _, r := range toVerify {
 		if _, err := downloadPackage(context.Background(), r, io.Discard, nil); err != nil {
 			return fmt.Errorf("%s: %w", r.Filename, err)
 		}
@@ -114,6 +184,38 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 	}
 	_, err = output.Write(signed)
 	return err
+}
+
+func validateInventory(records []record, latest map[string]record) error {
+	seen := map[string]bool{}
+	active := map[string]bool{}
+	var visit func(string) error
+	visit = func(name string) error {
+		if active[name] {
+			return fmt.Errorf("repository dependency cycle at %s", name)
+		}
+		if seen[name] {
+			return nil
+		}
+		active[name] = true
+		for _, dep := range latest[name].Depends {
+			if _, ok := latest[dep]; !ok {
+				return fmt.Errorf("%s requires %s, which is absent from the complete inventory", name, dep)
+			}
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+		delete(active, name)
+		seen[name] = true
+		return nil
+	}
+	for _, r := range records {
+		if err := visit(r.Name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func indexPackage(directory *url.URL, archive string) (record, error) {

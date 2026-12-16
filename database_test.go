@@ -27,6 +27,11 @@ func testRoot(t *testing.T) string {
 
 func localPackage(t *testing.T, name, extra string, payload ...testEntry) string {
 	t.Helper()
+	return versionedTestPackage(t, name, "1.0", extra, payload...)
+}
+
+func versionedTestPackage(t *testing.T, name, version, extra string, payload ...testEntry) string {
+	t.Helper()
 	var size int
 	var hashes strings.Builder
 	for _, entry := range payload {
@@ -36,18 +41,18 @@ func localPackage(t *testing.T, name, extra string, payload ...testEntry) string
 		}
 	}
 	meta := fmt.Sprintf(`name = %q
-version = "1.0"
+version = %q
 release = 1
 architecture = "x86_64"
 description = "Test package"
 license = "MIT"
 installed_size = %d
-%s`, name, size, extra)
+%s`, name, version, size, extra)
 	data := makeTestArchive(t, append([]testEntry{
 		{"metadata.toml", tar.TypeReg, meta},
 		{"manifest.sha256", tar.TypeReg, hashes.String()},
 	}, payload...)...)
-	archive := filepath.Join(t.TempDir(), name+"-1.0-1-x86_64.spk")
+	archive := filepath.Join(t.TempDir(), name+"-"+version+"-1-x86_64.spk")
 	if err := os.WriteFile(archive, data, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -199,6 +204,34 @@ func TestIndependentRelease(t *testing.T) {
 		}
 		if err := independentRelease(root, uint32(os.Geteuid())); (err == nil) != tc.valid {
 			t.Errorf("%q: %v", tc.release, err)
+		}
+	}
+}
+
+func TestAssemblyPlan(t *testing.T) {
+	base := localPackage(t, "base", "", testEntry{"root/usr/lib/base", tar.TypeReg, "base"})
+	app := localPackage(t, "app", "depends = [\"base\"]\n", testEntry{"root/usr/bin/app", tar.TypeReg, "app"})
+	conflict := localPackage(t, "conflict", "", testEntry{"root/usr/bin/app", tar.TypeReg, "collision"})
+	newer := versionedTestPackage(t, "base", "2.0", "", testEntry{"root/usr/lib/base", tar.TypeReg, "replacement"})
+	var output bytes.Buffer
+	if err := assemblyPlan([]string{app, base, base}, &output); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := output.String(), base+"\n"+app+"\n"; got != want {
+		t.Fatalf("order = %q, want %q", got, want)
+	}
+	for _, tc := range []struct {
+		archives []string
+		message  string
+	}{
+		{[]string{app}, "requires missing package base"},
+		{[]string{app, base, conflict}, "both own usr/bin/app"},
+		{[]string{base, newer}, "conflicting archives for base"},
+	} {
+		output.Reset()
+		err := assemblyPlan(tc.archives, &output)
+		if err == nil || !strings.Contains(err.Error(), tc.message) || output.Len() != 0 {
+			t.Fatalf("expected %q before printing a plan, got %v and %q", tc.message, err, &output)
 		}
 	}
 }

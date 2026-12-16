@@ -19,7 +19,8 @@ func printUsage(w io.Writer) {
 
 Usage:
   spk [--plain] COMMAND
-  spk get PACKAGE
+  spk get PACKAGE [--branch main|testing]
+  spk branch [main|testing]
   spk rm PACKAGE
   spk ls [-a]
   spk search PACKAGE
@@ -27,9 +28,10 @@ Usage:
   spk sync
   spk update
   spk build
+  spk plan FILE.spk ...
   spk verify FILE.spk
   spk pack METADATA.toml ROOT
-  spk index SERIAL ASSET_URL KEY.pem [--previous INDEX] FILE.spk ...
+  spk index SERIAL ASSET_URL KEY.pem [--complete] [--previous INDEX] [--inherit-main INDEX] [FILE.spk ...]
   spk --root /path/to/silen get ./FILE.spk
   spk --root /path/to/silen rm PACKAGE
   spk --root /path/to/silen ls
@@ -59,22 +61,18 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		printUsage(stderr)
 		return 2
 	}
-	pending := func() int {
-		fmt.Fprintf(stderr, "spk: '%s' is not implemented yet\n", command)
-		return 3
-	}
 	var err error
 	switch command {
 	case "--root":
 		if len(args) > 0 && args[0] == "" {
 			return usage("--root requires an absolute directory path")
 		}
-		if len(args) == 2 && args[1] == "ls" {
+		if len(args) == 2 && (args[1] == "ls" || args[1] == "update") {
 			err = targetCommand(ctx, args[0], args[1], "", ui)
 		} else if len(args) == 3 && (args[1] == "get" || args[1] == "rm") {
 			err = targetCommand(ctx, args[0], args[1], args[2], ui)
 		} else {
-			return usage("--root expects a path followed by get, rm or ls")
+			return usage("--root expects a path followed by get, rm, ls or update")
 		}
 	case "help", "-h", "--help":
 		if len(args) != 0 {
@@ -91,12 +89,37 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			return usage("pack expects a metadata file and a staging root")
 		}
 		err = packCommand(args[0], args[1], stdout)
+	case "plan":
+		if len(args) == 0 {
+			return usage("plan expects package archives")
+		}
+		err = assemblyPlan(args, stdout)
 	case "index":
-		if len(args) < 4 {
+		if len(args) < 3 {
 			return usage("index expects a serial, HTTPS asset directory, signing key and package archives")
 		}
 		err = writeIndex(args[0], args[1], args[2], args[3:], stdout)
+	case "branch":
+		if len(args) > 1 || (len(args) == 1 && args[0] == "") {
+			return usage("branch expects main or testing")
+		}
+		var branch string
+		if len(args) == 1 {
+			branch = args[0]
+		}
+		err = branchCommand(branch, stdout)
 	case "verify", "search", "info", "get", "rm":
+		var branch string
+		if command == "get" && len(args) == 3 && args[1] == "--branch" {
+			branch = args[2]
+			if err := validateBranch(branch); err != nil {
+				return usage(err.Error())
+			}
+			if strings.Contains(args[0], "/") {
+				return usage("--branch requires a repository package name")
+			}
+			args = args[:1]
+		}
 		if len(args) != 1 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 			return usage(command + " expects one argument")
 		}
@@ -104,7 +127,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		case "verify":
 			err = verifyFile(args[0], stdout)
 		case "get", "rm":
-			err = targetCommand(ctx, "", command, args[0], ui)
+			err = targetCommand(ctx, "", command, args[0], ui, branch)
 		default:
 			err = queryRepository(ctx, command, args[0], ui)
 		}
@@ -127,7 +150,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		case "sync":
 			err = queryRepository(ctx, command, "", ui)
 		default:
-			return pending()
+			err = targetCommand(ctx, "", command, "", ui)
 		}
 	default:
 		return usage("unknown command " + command)
@@ -172,7 +195,7 @@ func main() {
 		os.Exit(run(args, os.Stdout, os.Stderr))
 	}
 	switch command[0] {
-	case "get", "rm", "ls", "sync", "build", "--root":
+	case "get", "rm", "ls", "sync", "update", "build", "--root":
 	default:
 		os.Exit(run(args, os.Stdout, os.Stderr))
 	}

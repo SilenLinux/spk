@@ -30,13 +30,18 @@ Ed25519 `public_key` in `~/.config/spk/repository.toml` or
 `spk search hello`. With a synced index, `spk --root "$target" get hello`
 resolves and installs dependencies too.
 
-On independent Silen, the system's SPK marker and release metadata let root
-run `spk get`, `spk rm` and `spk ls` directly. System repository config
-lives at `/etc/spk/repository.toml`. You can run `spk sync`, `spk search`
-and `spk info` as a regular user with that configuration. Run
-`sudo spk sync` to refresh the system cache before installing packages.
-Search, info and `ls -a` can read that signed index as a regular user.
-Live-system upgrades are in development.
+On independent Silen, run `spk branch` to see the active branch. Main is
+the default. Use `sudo spk branch testing` or `sudo spk branch main` to
+change it, then use `sudo spk sync` to refresh that branch's signed
+index. Search, info and `ls -a` can read it as a regular user.
+
+`sudo spk get firefox --branch testing` resolves that request using
+testing and leaves the active branch selection in place. `sudo spk update`
+upgrades from the synced active branch. SPK refuses automatic downgrades and
+holds kernel upgrades until the boot files can be updated together. Edited
+configuration is preserved if the upstream file is unchanged. If both versions
+changed, reconcile the local configuration before retrying.
+
 See [SPEC.md](SPEC.md) for the formats and signing workflow.
 
 Use `spk pack METADATA.toml ROOT` to package an already staged filesystem.

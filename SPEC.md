@@ -147,34 +147,35 @@ and the wrong key order. A failed check stops the operation.
 
 ### Signing
 
-Publish a single `index.signed` file after all referenced binary assets are
-available. The first line holds 128 hex characters for an Ed25519 signature.
-The signature covers every byte after the first newline. The signed data
-starts with `SPK1 N\n`, where `N` is a positive decimal serial without leading
-zeros, then the records. An empty index ends directly after the header.
-Increase the serial with every content change.
+Publish one current `index.signed` per branch after all new binary assets
+are available. The first line holds 128 lowercase hex characters for an
+Ed25519 signature. The signature covers every byte after the first newline.
+Main starts with `SPK1 N\n` for compatibility with existing clients.
+Testing starts with `SPK2 testing N\n`. The positive decimal serial `N` has
+no leading zeros and increases on every change. The header is followed by the
+eight-line records above.
 
-SPK uses the configured public key and verifies the signature before parsing
-the records. It saves the complete verified file with an atomic rename and
-rejects lower serials and changes at a cached serial. This state only applies
-while the cache is present. Fresh clients depend on the trusted HTTPS
-publisher for freshness. Key rotation is still pending.
+SPK verifies the signature and checks that the signed header matches the
+requested branch. Separate caches retain the highest verified serial and
+reject changed contents at the same serial. Deleting a cache removes its
+serial history. New installations trust the publisher's HTTPS endpoint for
+freshness. Existing main caches and signing keys carry over.
 
-Upload the verified binaries from the Silen build first. On the signing
-machine, provide the private Ed25519 key as a PKCS#8 PEM file. Keep that
-file outside Git and the recipe containers.
+Keep the owner-only Ed25519 PKCS#8 private key outside Git and build
+containers. Upload the immutable verified SPK archives first, then stage
+the inventory locally.
 
 ```bash
-spk index "$serial" "$asset_directory_url" "$signing_key_file" ./*.spk > index.signed.new
+spk index "$serial" "$asset_url" "$key" --complete --previous "$main_index" ./*.spk > main.signed
+spk index "$testing_serial" "$asset_url" "$key" --inherit-main main.signed --previous "$testing_index" ./*.spk > testing.signed
 ```
 
-For the first index, pass all archives. For later releases add
-`--previous index.signed` before the new archives. SPK checks the previous
-signature with the same key, requires a higher serial and rejects repeated
-filenames. Older records keep their original URLs. The command checks each
-local archive, then downloads and hashes the matching HTTPS release asset.
-It writes the signed index only after every asset has been verified. Upload
-the finished index to the repository URL after the command succeeds.
+Omit `--previous` on the first signing for a branch. Complete indexes select
+one newest record per name, check for missing dependencies and cycles, and
+fetch and hash newly added HTTPS assets before signing. Testing inherits
+main and retains newer testing versions and testing-only packages. Inherited
+archives keep their signed URLs and hashes. Use a new package release for
+changed archive contents.
 
 ### Versions
 
@@ -208,7 +209,10 @@ under `etc/` and leaves shared directories in place. It refuses to remove
 required and essential packages. Live `get`, `rm` and installed listing require root on a system with a trusted
 SPK marker and independent Silen release metadata. There, SPK uses
 `/etc/spk/repository.toml` and `/var/cache/spk`. Standalone queries and cache
-use the user's XDG config and cache directories. Upgrades and expanded
-filesystem metadata are pending. To package a staged tree, run
+use the user's XDG config and cache directories. The active branch is stored in `/etc/spk/branch`. The system caches main
+at `/var/cache/spk/index.signed` and testing at
+`/var/cache/spk/testing-index.signed`. Name-based upgrades use the
+same transaction journal as installs. Kernel and initramfs lifecycle
+management is pending. To package a staged tree, run
 `spk pack METADATA.toml ROOT`. It generates the regular file manifest,
 calculates installed size and validates the resulting archive.

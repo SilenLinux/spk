@@ -271,3 +271,98 @@ func TestIndexRequiresMatchingPublishedAssets(t *testing.T) {
 		}
 	}
 }
+
+func TestRepositoryUpgrade(t *testing.T) {
+	key, secret, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := localPackage(t, "hello", "",
+		testEntry{"root/usr/bin/hello", tar.TypeReg, "old"},
+		testEntry{"root/usr/bin/removed", tar.TypeReg, "obsolete"},
+		testEntry{"root/etc/example.conf", tar.TypeReg, "default"})
+	next := versionedTestPackage(t, "hello", "2.0", "",
+		testEntry{"root/usr/bin/hello", tar.TypeReg, "new"},
+		testEntry{"root/etc/example.conf", tar.TypeReg, "default"})
+	nextData, err := os.ReadFile(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/"+filepath.Base(next) {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(nextData)
+	}))
+	defer server.Close()
+	transport := http.DefaultTransport
+	http.DefaultTransport = server.Client().Transport
+	defer func() { http.DefaultTransport = transport }()
+
+	root, config, cache := testRoot(t), t.TempDir(), t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", config)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	for _, dir := range []string{config, cache} {
+		if err := os.Mkdir(filepath.Join(dir, "spk"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings := fmt.Sprintf("url = %q\npublic_key = %q\n", server.URL, fmt.Sprintf("%x", key))
+	if err := os.WriteFile(filepath.Join(config, "spk", "repository.toml"), []byte(settings), 0600); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(testRecord("hello", "2.0"), "https://example.test", server.URL, 1)
+	body = strings.Replace(body, fmt.Sprintf("%064x", 1), fmt.Sprintf("%x", sha256.Sum256(nextData)), 1)
+	signed := []byte("SPK1 2\n" + body)
+	raw := fmt.Appendf(nil, "%x\n%s", ed25519.Sign(secret, signed), signed)
+	if err := os.WriteFile(filepath.Join(cache, "spk/index.signed"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(args ...string) {
+		t.Helper()
+		var diag bytes.Buffer
+		if status := run(append([]string{"--root", root}, args...), &bytes.Buffer{}, &diag); status != 0 {
+			t.Fatalf("%v: %s", args, &diag)
+		}
+	}
+	check("get", first)
+	configPath := filepath.Join(root, "etc/example.conf")
+	if err := os.WriteFile(configPath, []byte("local"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	check("update")
+	for file, want := range map[string]string{"usr/bin/hello": "new", "etc/example.conf": "local"} {
+		if data, err := os.ReadFile(filepath.Join(root, file)); err != nil || string(data) != want {
+			t.Errorf("%s = %q, error = %v", file, data, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "usr/bin/removed")); !os.IsNotExist(err) {
+		t.Errorf("obsolete file remains: %v", err)
+	}
+	check("update")
+	check("rm", "hello")
+}
+
+func TestBranchSignatureBinding(t *testing.T) {
+	key, secret, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := []byte("SPK2 testing 9\n" + testRecord("hello", "1.0"))
+	raw := fmt.Appendf(nil, "%x\n%s", ed25519.Sign(secret, signed), signed)
+	testingCache := filepath.Join(t.TempDir(), "testing-index.signed")
+	mainCache := filepath.Join(t.TempDir(), "index.signed")
+	ui := newTerminal(&bytes.Buffer{}, &bytes.Buffer{}, true)
+	if err := cacheIndex(t.Context(), testingCache, key, raw, ui); err != nil {
+		t.Fatal(err)
+	}
+	if err := cacheIndex(t.Context(), mainCache, key, raw, ui); err == nil {
+		t.Fatal("testing index accepted into main")
+	}
+	signed = []byte("SPK2 testing 8\n" + testRecord("hello", "1.0"))
+	raw = fmt.Appendf(nil, "%x\n%s", ed25519.Sign(secret, signed), signed)
+	if err := cacheIndex(t.Context(), testingCache, key, raw, ui); err == nil {
+		t.Fatal("older testing index accepted")
+	}
+}
