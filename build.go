@@ -357,7 +357,7 @@ fi
 readonly srcdir=/work/src builddir=/work/build pkgdir=/stage
 export srcdir builddir pkgdir
 mkdir "$srcdir" "$builddir"
-declare -a source=() sha256sums=() depends=() makedepends=()
+declare -a source=() sha256sums=() noextract=() depends=() makedepends=()
 . /inputs/SPKBUILD
 set -euo pipefail
 declare -F build >/dev/null
@@ -386,6 +386,15 @@ for i in "${!source[@]}"; do
             --proto '=https' --proto-redir '=https' --output "$archive" -- "${source[i]}"
     fi
     printf '%s  %s\n' "${sha256sums[i]}" "$archive" | sha256sum -c -
+    filename=${source[i]##*/}
+    for raw in "${noextract[@]}"; do
+        if [[ $filename == "$raw" ]]; then
+            [[ $filename =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]
+            [[ ! -e $srcdir/$filename && ! -L $srcdir/$filename ]]
+            cp -- "$archive" "$srcdir/$filename"
+            continue 2
+        fi
+    done
     case "${source[i]}" in
         *.zip)
             bsdtar -xf "$archive" --no-same-owner --no-same-permissions -C "$srcdir"

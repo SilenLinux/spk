@@ -172,5 +172,18 @@ package() {
 		if _, err := runRecipe(t.Context(), work, image, false); err == nil {
 			t.Fatal("build accepted a source cache entry with the wrong checksum")
 		}
+
+		digest = fmt.Sprintf("%x", sha256.Sum256(data))
+		if err := os.WriteFile(filepath.Join(cache, digest), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		rawRecipe := bytes.Replace([]byte(recipe), []byte("local_source=src"), []byte(
+			"source=(https://example.invalid/hello)\nsha256sums=("+digest+")\nnoextract=(hello)"), 1)
+		if err := os.WriteFile(filepath.Join(work, "SPKBUILD"), rawRecipe, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runRecipe(t.Context(), work, image, false); err != nil {
+			t.Fatal(err)
+		}
 	})
 }
