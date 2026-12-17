@@ -270,6 +270,20 @@ func TestIndexRequiresMatchingPublishedAssets(t *testing.T) {
 			t.Fatalf("index exit %d, stdout %q, stderr %q", status, &out, &diag)
 		}
 	}
+	mode.Store(0)
+	assets := filepath.Join(t.TempDir(), "assets")
+	if err := os.WriteFile(assets, []byte(file+"\t"+args[2]+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	diag.Reset()
+	if run([]string{"index", "5", server.URL + "/unused", keyFile, "--assets", assets}, &out, &diag) != 0 {
+		t.Fatalf("index with asset list: %s", &diag)
+	}
+	idx, err = verifyIndex(out.Bytes(), pub)
+	if err != nil || len(idx.Records) != 1 || idx.Records[0].URL != r.URL {
+		t.Fatalf("asset list index = %#v, error = %v", idx, err)
+	}
 }
 
 func TestRepositoryUpgrade(t *testing.T) {
@@ -364,5 +378,144 @@ func TestBranchSignatureBinding(t *testing.T) {
 	raw = fmt.Appendf(nil, "%x\n%s", ed25519.Sign(secret, signed), signed)
 	if err := cacheIndex(t.Context(), testingCache, key, raw, ui); err == nil {
 		t.Fatal("older testing index accepted")
+	}
+}
+
+func TestLegacyAudioMigration(t *testing.T) {
+	key, secret, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := localPackage(t, legacyAudio, "",
+		testEntry{"root/usr/bin/pipewire", tar.TypeReg, "old pipewire"},
+		testEntry{"root/usr/bin/wireplumber", tar.TypeReg, "old wireplumber"},
+		testEntry{"root/etc/audio.conf", tar.TypeReg, "factory"},
+		testEntry{"root/usr/bin/audio-obsolete", tar.TypeReg, "obsolete"})
+	pipewire := localPackage(t, "pipewire", "",
+		testEntry{"root/usr/bin/pipewire", tar.TypeReg, "new pipewire"},
+		testEntry{"root/etc/audio.conf", tar.TypeReg, "factory"})
+	wireplumber := localPackage(t, "wireplumber", "", testEntry{"root/usr/bin/wireplumber", tar.TypeReg, "new wireplumber"})
+	meta := versionedTestPackageRelease(t, legacyAudio, "1.0", 3, "depends = [\"pipewire\", \"wireplumber\"]\n")
+
+	for _, scenario := range []string{"fresh", "upgrade", "conflict"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, config, cache := testRoot(t), t.TempDir(), t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", config)
+			t.Setenv("XDG_CACHE_HOME", cache)
+			if err := os.Mkdir(filepath.Join(config, "spk"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(cache, "spk/packages"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			settings := fmt.Sprintf("url = \"https://example.test/index.signed\"\npublic_key = %q\n", fmt.Sprintf("%x", key))
+			if err := os.WriteFile(filepath.Join(config, "spk/repository.toml"), []byte(settings), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var records []string
+			for i, filename := range []string{pipewire, wireplumber, meta} {
+				f, err := os.Open(filename)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m, err := readPackage(f)
+				f.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(filename)
+				if err != nil {
+					t.Fatal(err)
+				}
+				digest := fmt.Sprintf("%x", sha256.Sum256(data))
+				if err := os.WriteFile(filepath.Join(cache, "spk/packages", digest+".spk"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				// Visit PipeWire first so the conflict occurs after ownership transfer was planned.
+				if i == 1 && scenario == "conflict" {
+					m.Depends = []string{"pipewire"}
+				}
+				records = append(records, fmt.Sprintf("name=%q\nversion=%q\nrelease=\"%d\"\narch=%q\ndepends=%q\nfilename=%q\nsha256=%q\nurl=%q\n",
+					m.Name, m.Version, m.Release, m.Architecture, strings.Join(m.Depends, " "), m.filename(), digest,
+					"https://example.test/"+m.filename()))
+			}
+			body := []byte("SPK1 2\n" + strings.Join(records, "\n"))
+			raw := fmt.Appendf(nil, "%x\n%s", ed25519.Sign(secret, body), body)
+			if err := os.WriteFile(filepath.Join(cache, "spk/index.signed"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			check := func(status int, args ...string) {
+				t.Helper()
+				var diag bytes.Buffer
+				if got := run(append([]string{"--root", root}, args...), &bytes.Buffer{}, &diag); got != status {
+					t.Fatalf("%v: got %d, want %d: %s", args, got, status, &diag)
+				}
+			}
+			if scenario != "fresh" {
+				check(0, "get", legacy)
+				if err := os.WriteFile(filepath.Join(root, "etc/audio.conf"), []byte("local"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch scenario {
+			case "fresh":
+				check(0, "get", legacyAudio)
+			case "upgrade":
+				check(0, "get", "pipewire")
+			case "conflict":
+				check(1, "update")
+			}
+			system, err := openTarget(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer system.Close()
+			var db database
+			if err := readState(system, dbPath, &db); err != nil {
+				t.Fatal(err)
+			}
+			owner := legacyAudio
+			content := "old pipewire"
+			if scenario != "conflict" {
+				owner, content = "pipewire", "new pipewire"
+				if len(db.Packages[legacyAudio].Files) != 0 {
+					t.Fatal("metapackage still owns files")
+				}
+				if _, err := system.Lstat("usr/bin/audio-obsolete"); !os.IsNotExist(err) {
+					t.Fatalf("obsolete file: %v", err)
+				}
+			}
+			if _, ok := db.Packages[owner].Files["usr/bin/pipewire"]; !ok {
+				t.Fatalf("%s does not own PipeWire", owner)
+			}
+			if data, err := system.ReadFile("usr/bin/pipewire"); err != nil || string(data) != content {
+				t.Fatalf("PipeWire = %q, %v", data, err)
+			}
+			configValue := "local"
+			if scenario == "fresh" {
+				configValue = "factory"
+			}
+			if data, err := system.ReadFile("etc/audio.conf"); err != nil || string(data) != configValue {
+				t.Fatalf("custom configuration = %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestKernelHoldDoesNotBlockDependencyInstall(t *testing.T) {
+	kernel := metadata{Name: "linux", Version: "7.3.8", Release: 5}
+	installed := map[string]installedPackage{"linux": {Metadata: kernel}}
+	newer := kernel
+	newer.Release++
+	records := []record{
+		{metadata: newer},
+		{metadata: metadata{Name: "linux-headers", Version: "7.3.8", Release: 6, Depends: []string{"linux"}}},
+	}
+	changes, err := resolveChanges(records, installed, "linux-headers")
+	if err != nil || len(changes) != 1 || changes[0].Name != "linux-headers" {
+		t.Fatalf("headers install = %v, %v", changes, err)
+	}
+	if _, err := resolveChanges(records, installed, "linux"); err == nil {
+		t.Fatal("kernel upgrade was not held")
 	}
 }

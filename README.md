@@ -42,6 +42,11 @@ holds kernel upgrades until the boot files can be updated together. Edited
 configuration is preserved if the upstream file is unchanged. If both versions
 changed, reconcile the local configuration before retrying.
 
+Older Silen installations can install the `spk` package and run
+`sudo spk-next update` to use the current updater alongside the copy
+provided by the installation image. SPK transfers ownership of the old
+combined audio payload to its split packages in one update transaction.
+
 See [SPEC.md](SPEC.md) for the formats and signing workflow.
 
 Use `spk pack METADATA.toml ROOT` to package an already staged filesystem.

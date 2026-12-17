@@ -604,6 +604,14 @@ func installFromRepository(ctx context.Context, root *os.Root, db *database, tx 
 	if name != "" && len(packages) == 0 {
 		return 0, 0, fmt.Errorf("%s is already installed", name)
 	}
+	if combinedAudioInstalled(db.Packages) {
+		for _, r := range packages {
+			if splitAudioMetapackage(r) {
+				tx.splitLegacyAudio = true
+				break
+			}
+		}
+	}
 	for _, r := range packages {
 		ui.packageLine(r.metadata, name != "" && r.Name != name)
 	}
@@ -649,11 +657,27 @@ func newestRecords(records []record) map[string]record {
 	return latest
 }
 
-func resolveChanges(records []record, installed map[string]installedPackage, name string) ([]record, error) {
+const legacyAudio = "silen-live-audio"
+
+func combinedAudioInstalled(installed map[string]installedPackage) bool {
+	m := installed[legacyAudio].Metadata
+	return m.Version == "1.0" && (m.Release == 1 || m.Release == 2)
+}
+
+func splitAudioMetapackage(r record) bool {
+	return r.Name == legacyAudio && r.Version == "1.0" && r.Release == 3 &&
+		slices.Contains(r.Depends, "pipewire") && slices.Contains(r.Depends, "wireplumber")
+}
+
+func legacyAudioReceiver(name string) bool {
+	return name == "pipewire" || name == "wireplumber" || name == "lua54"
+}
+
+func resolveChanges(records []record, installed map[string]installedPackage, requested string) ([]record, error) {
 	latest := newestRecords(records)
 	var targets []string
-	if name != "" {
-		targets = append(targets, name)
+	if requested != "" {
+		targets = append(targets, requested)
 	} else {
 		for name, current := range installed {
 			if r, ok := latest[name]; name != "linux" && ok && comparePackage(r.metadata, current.Metadata) > 0 {
@@ -683,12 +707,16 @@ func resolveChanges(records []record, installed map[string]installedPackage, nam
 		needsInstallation := true
 		if current, exists := installed[name]; exists {
 			order := comparePackage(r.metadata, current.Metadata)
+			if name == "linux" && order > 0 {
+				if requested == name {
+					return errors.New("linux requires a coordinated bootloader and initramfs update")
+				}
+				seen[name] = done
+				return nil
+			}
 			if order < 0 {
 				return fmt.Errorf("%s %s-%d is newer than %s-%d in this branch; automatic downgrades are disabled",
 					name, current.Metadata.Version, current.Metadata.Release, r.Version, r.Release)
-			}
-			if order > 0 && name == "linux" {
-				return errors.New("linux requires a coordinated bootloader and initramfs update")
 			}
 			if order == 0 {
 				if current.Metadata.filename() != r.Filename || (current.SHA256 != "" && current.SHA256 != r.SHA256) ||
@@ -712,6 +740,12 @@ func resolveChanges(records []record, installed map[string]installedPackage, nam
 	}
 	for _, name := range targets {
 		if err := visit(name); err != nil {
+			return nil, err
+		}
+	}
+	if combinedAudioInstalled(installed) && splitAudioMetapackage(latest[legacyAudio]) &&
+		(changed["pipewire"] || changed["wireplumber"] || changed["lua54"]) {
+		if err := visit(legacyAudio); err != nil {
 			return nil, err
 		}
 	}

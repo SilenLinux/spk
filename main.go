@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `spk `+version+` - Silen package manager
@@ -31,7 +31,7 @@ Usage:
   spk plan FILE.spk ...
   spk verify FILE.spk
   spk pack METADATA.toml ROOT
-  spk index SERIAL ASSET_URL KEY.pem [--complete] [--previous INDEX] [--inherit-main INDEX] [FILE.spk ...]
+  spk index SERIAL ASSET_URL KEY.pem [--complete] [--previous INDEX] [--inherit-main INDEX] [--assets LIST] [FILE.spk ...]
   spk --root /path/to/silen get ./FILE.spk
   spk --root /path/to/silen rm PACKAGE
   spk --root /path/to/silen ls

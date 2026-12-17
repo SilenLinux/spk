@@ -165,6 +165,11 @@ Keep the owner-only Ed25519 PKCS#8 private key outside Git and build
 containers. Upload the immutable verified SPK archives first, then stage
 the inventory locally.
 
+Use `--assets LIST` to reuse archives from several release URLs in one
+index. Each line contains a local archive path, a tab, and the HTTPS
+directory that serves it. SPK checks these assets the same way it checks
+archives from the default asset directory.
+
 ```bash
 spk index "$serial" "$asset_url" "$key" --complete --previous "$main_index" ./*.spk > main.signed
 spk index "$testing_serial" "$asset_url" "$key" --inherit-main main.signed --previous "$testing_index" ./*.spk > testing.signed

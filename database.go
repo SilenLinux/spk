@@ -46,6 +46,8 @@ type transaction struct {
 	Dirs       []string
 	Replaced   map[int]bool `json:",omitempty"`
 	Keep       map[int]bool `json:",omitempty"`
+
+	splitLegacyAudio bool
 }
 
 func trustedDir(root *os.Root, name string) error {
@@ -439,6 +441,9 @@ func planInstall(ctx context.Context, root *os.Root, db *database, tx *transacti
 	if upgrading && (expected == nil || comparePackage(m, old.Metadata) <= 0) {
 		return metadata{}, fmt.Errorf("%s is already installed", m.Name)
 	}
+	if tx.splitLegacyAudio && m.Name == legacyAudio && len(members) != 0 {
+		return metadata{}, errors.New("the split audio metapackage must have an empty payload")
+	}
 	for _, dep := range m.Depends {
 		if _, exists := db.Packages[dep]; !exists {
 			return metadata{}, fmt.Errorf("missing dependency %q (install it from the repository first)", dep)
@@ -468,10 +473,12 @@ func planInstall(ctx context.Context, root *os.Root, db *database, tx *transacti
 		}
 	}
 	slices.Sort(tx.Dirs)
+	legacy := db.Packages[legacyAudio]
+	transfer := tx.splitLegacyAudio && expected != nil && legacyAudioReceiver(m.Name)
 	for other, p := range db.Packages {
 		for name := range p.Files {
 			_, conflict := members[name]
-			if dirs[name] || (conflict && other != m.Name) {
+			if dirs[name] || (conflict && other != m.Name && !(transfer && other == legacyAudio)) {
 				return metadata{}, fmt.Errorf("%q is owned by %s", name, other)
 			}
 		}
@@ -479,6 +486,10 @@ func planInstall(ctx context.Context, root *os.Root, db *database, tx *transacti
 	for i := start; i < len(tx.Files); i++ {
 		name := tx.Files[i]
 		oldFile, owned := old.Files[name]
+		if !owned && transfer {
+			oldFile, owned = legacy.Files[name]
+			delete(legacy.Files, name)
+		}
 		if err := prepareReplacement(root, tx, i, name, owned, oldFile, members[name], false); err != nil {
 			return metadata{}, err
 		}

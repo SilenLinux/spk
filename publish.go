@@ -24,12 +24,9 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 	if err != nil || serial == 0 || strconv.FormatUint(serial, 10) != serialText {
 		return errors.New("index serial must be a positive decimal integer")
 	}
-	directory, err := url.Parse(base)
-	if err != nil || !httpsURL(base) || directory.RawQuery != "" || directory.ForceQuery {
-		return errors.New("asset directory must be an absolute HTTPS URL")
-	}
-	if strings.ContainsAny(base, "$`") {
-		return errors.New("asset directory contains characters forbidden in the index")
+	directory, err := assetDirectory(base)
+	if err != nil {
+		return err
 	}
 
 	info, err := os.Lstat(keyFile)
@@ -59,7 +56,7 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 	}
 	defer clear(key)
 	branch := "main"
-	var previous, mainIndex string
+	var previous, mainIndex, assetsFile string
 	complete := false
 	for len(archives) > 0 && strings.HasPrefix(archives[0], "--") {
 		option := archives[0]
@@ -80,6 +77,8 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 			mainIndex = value
 			branch = "testing"
 			complete = true
+		case "--assets":
+			assetsFile = value
 		default:
 			return fmt.Errorf("unknown index option %s", option)
 		}
@@ -121,11 +120,36 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 		seen[r.Filename] = r.SHA256
 	}
 	var additions []record
-	slices.Sort(archives)
+	type asset struct {
+		archive string
+		base    *url.URL
+	}
+	assets := make([]asset, 0, len(archives))
 	for _, archive := range archives {
-		r, err := indexPackage(directory, archive)
+		assets = append(assets, asset{archive, directory})
+	}
+	if assetsFile != "" {
+		data, err := readBoundedFile(assetsFile, maxIndex)
 		if err != nil {
-			return fmt.Errorf("%s: %w", archive, err)
+			return err
+		}
+		for i, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+			archive, base, ok := strings.Cut(line, "\t")
+			if !ok || archive == "" || strings.Contains(base, "\t") {
+				return fmt.Errorf("invalid asset list line %d", i+1)
+			}
+			directory, err := assetDirectory(base)
+			if err != nil {
+				return fmt.Errorf("asset list line %d: %w", i+1, err)
+			}
+			assets = append(assets, asset{archive, directory})
+		}
+	}
+	slices.SortFunc(assets, func(a, b asset) int { return strings.Compare(a.archive, b.archive) })
+	for _, asset := range assets {
+		r, err := indexPackage(asset.base, asset.archive)
+		if err != nil {
+			return fmt.Errorf("%s: %w", asset.archive, err)
 		}
 		if digest, exists := seen[r.Filename]; exists {
 			if complete && digest == r.SHA256 {
@@ -184,6 +208,17 @@ func writeIndex(serialText, base, keyFile string, archives []string, output io.W
 	}
 	_, err = output.Write(signed)
 	return err
+}
+
+func assetDirectory(base string) (*url.URL, error) {
+	directory, err := url.Parse(base)
+	if err != nil || !httpsURL(base) || directory.RawQuery != "" || directory.ForceQuery {
+		return nil, errors.New("asset directory must be an absolute HTTPS URL")
+	}
+	if strings.ContainsAny(base, "$`") {
+		return nil, errors.New("asset directory contains characters forbidden in the index")
+	}
+	return directory, nil
 }
 
 func validateInventory(records []record, latest map[string]record) error {

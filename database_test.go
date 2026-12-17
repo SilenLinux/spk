@@ -32,6 +32,11 @@ func localPackage(t *testing.T, name, extra string, payload ...testEntry) string
 
 func versionedTestPackage(t *testing.T, name, version, extra string, payload ...testEntry) string {
 	t.Helper()
+	return versionedTestPackageRelease(t, name, version, 1, extra, payload...)
+}
+
+func versionedTestPackageRelease(t *testing.T, name, version string, release int, extra string, payload ...testEntry) string {
+	t.Helper()
 	var size int
 	var hashes strings.Builder
 	for _, entry := range payload {
@@ -42,17 +47,17 @@ func versionedTestPackage(t *testing.T, name, version, extra string, payload ...
 	}
 	meta := fmt.Sprintf(`name = %q
 version = %q
-release = 1
+release = %d
 architecture = "x86_64"
 description = "Test package"
 license = "MIT"
 installed_size = %d
-%s`, name, version, size, extra)
+%s`, name, version, release, size, extra)
 	data := makeTestArchive(t, append([]testEntry{
 		{"metadata.toml", tar.TypeReg, meta},
 		{"manifest.sha256", tar.TypeReg, hashes.String()},
 	}, payload...)...)
-	archive := filepath.Join(t.TempDir(), name+"-"+version+"-1-x86_64.spk")
+	archive := filepath.Join(t.TempDir(), fmt.Sprintf("%s-%s-%d-x86_64.spk", name, version, release))
 	if err := os.WriteFile(archive, data, 0600); err != nil {
 		t.Fatal(err)
 	}
