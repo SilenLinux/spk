@@ -624,14 +624,15 @@ func installFromRepository(ctx context.Context, root *os.Root, db *database, tx 
 		if len(packages) > 1 {
 			detail = fmt.Sprintf("%s (%d/%d)", r.Name, i+1, len(packages))
 		}
-		ui.step("Downloading", detail, nil)
+		ui.step("Downloading package", detail, nil)
 		archive, n, err := cachePackage(ctx, filepath.Join(filepath.Dir(cache), "packages"), r, ui, detail, downloaded)
 		if err != nil {
 			return 0, 0, fmt.Errorf("%s: %w", r.Name, err)
 		}
 		downloaded += n
-		ui.step("Verifying package", detail, nil)
-		m, err := planInstall(ctx, root, db, tx, archive, &r)
+		ui.step("Verifying archive checksum", detail, nil)
+		ui.step("Validating package contents", detail, nil)
+		m, err := planInstall(ctx, root, db, tx, archive, &r, nil)
 		if err != nil {
 			return 0, 0, fmt.Errorf("%s: %w", r.Name, err)
 		}
@@ -783,7 +784,7 @@ func cachePackage(ctx context.Context, dir string, r record, ui *terminal, detai
 	}
 	defer os.Remove(tmp.Name())
 	progress := &progressCount{base: downloaded}
-	ui.step("Downloading", detail, progress)
+	ui.step("Downloading package", detail, progress)
 	n, err := downloadPackage(ctx, r, tmp, progress)
 	if err := errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
 		return "", 0, err

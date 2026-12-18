@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const version = "0.1.1"
+var version = "0.2.0"
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `spk `+version+` - Silen package manager
@@ -27,6 +27,7 @@ Usage:
   spk info PACKAGE
   spk sync
   spk update
+  spk up | self-update
   spk build
   spk plan FILE.spk ...
   spk verify FILE.spk
@@ -84,6 +85,8 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			return usage("version takes no arguments")
 		}
 		fmt.Fprintln(stdout, "spk "+version)
+		fmt.Fprintln(stdout, "arch: x86_64")
+		fmt.Fprintln(stdout, "release key: "+releaseKeyID+" "+releasePublicKeyHex)
 	case "pack":
 		if len(args) != 2 {
 			return usage("pack expects a metadata file and a staging root")
@@ -140,6 +143,11 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		default:
 			return usage("ls accepts only the optional -a flag")
 		}
+	case "up", "self-update":
+		if len(args) != 0 {
+			return usage(command + " takes no arguments")
+		}
+		err = selfUpdateCommand(ctx, ui)
 	case "sync", "update", "build":
 		if len(args) != 0 {
 			return usage(command + " takes no arguments")

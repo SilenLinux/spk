@@ -10,6 +10,7 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode"
@@ -148,9 +149,15 @@ func readPackage(input io.Reader) (metadata, error) {
 	return scanPackage(input, nil)
 }
 
-func scanPackage(input io.Reader, stage func(*tar.Header, string, io.Reader) error) (metadata, error) {
+// stageFunc consumes one payload entry and returns the SHA-256 of a regular
+// file's content. Returning the digest lets the caller hash each file once
+// while it is already being written to the transaction directory.
+type stageFunc func(*tar.Header, string, io.Reader) (string, error)
+
+func scanPackage(input io.Reader, stage stageFunc) (metadata, error) {
 	var m metadata
-	z, err := zstd.NewReader(input, zstd.WithDecoderMaxMemory(128<<20), zstd.WithDecoderConcurrency(1))
+	concurrency := min(runtime.GOMAXPROCS(0), 4)
+	z, err := zstd.NewReader(input, zstd.WithDecoderMaxMemory(128<<20), zstd.WithDecoderConcurrency(concurrency))
 	if err != nil {
 		return m, err
 	}
@@ -223,7 +230,7 @@ func scanPackage(input io.Reader, stage func(*tar.Header, string, io.Reader) err
 					return m, fmt.Errorf("unexpected size for %q", name)
 				}
 				if stage != nil {
-					if err := stage(h, name, archive); err != nil {
+					if _, err := stage(h, name, archive); err != nil {
 						return m, err
 					}
 				}
@@ -233,14 +240,16 @@ func scanPackage(input io.Reader, stage func(*tar.Header, string, io.Reader) err
 				return m, errors.New("package payload exceeds size limit")
 			}
 			size += h.Size
-			hash := sha256.New()
-			content := io.TeeReader(archive, hash)
 			if stage != nil {
-				if err := stage(h, name, content); err != nil {
+				digest, err := stage(h, name, archive)
+				if err != nil {
 					return m, err
 				}
+				actual[name] = digest
+				continue
 			}
-			if _, err := io.Copy(io.Discard, content); err != nil {
+			hash := sha256.New()
+			if _, err := io.Copy(hash, archive); err != nil {
 				return m, err
 			}
 			actual[name] = hex.EncodeToString(hash.Sum(nil))

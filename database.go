@@ -11,9 +11,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -48,6 +50,7 @@ type transaction struct {
 	Keep       map[int]bool `json:",omitempty"`
 
 	splitLegacyAudio bool
+	trusted          map[string]error
 }
 
 func trustedDir(root *os.Root, name string) error {
@@ -229,6 +232,112 @@ func syncDir(root *os.Root, name string) error {
 	return dir.Sync()
 }
 
+// syncFilesystem flushes all dirty data and metadata on the target filesystem
+// with a single journal commit. Per-file fsync on packages with thousands of
+// files otherwise serializes every file on the ext4 journal.
+func syncFilesystem(root *os.Root) error {
+	dir, err := root.Open(stateDir)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	// SYS_SYNCFS is 306 on Linux amd64; the Go syscall package omits the name.
+	const sysSyncfs = 306
+	_, _, errno := syscall.Syscall(sysSyncfs, dir.Fd(), 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func syncUnsupported(err error) bool {
+	return err == syscall.ENOSYS || err == syscall.EINVAL
+}
+
+// syncStaged makes every staged transaction entry durable before the commit
+// journal is written. It prefers one syncfs call and falls back to a bounded
+// parallel fdatasync pass on filesystems without syncfs.
+func syncStaged(root *os.Root, tx *transaction, progress *progressCount) error {
+	if err := syncFilesystem(root); err == nil {
+		if progress != nil {
+			progress.read.Store(progress.total.Load())
+		}
+		return nil
+	} else if !syncUnsupported(err) {
+		return err
+	}
+	sem := make(chan struct{}, min(runtime.GOMAXPROCS(0), 8))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	record := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
+	for i := range tx.Files {
+		if tx.Keep[i] {
+			continue
+		}
+		entry := txEntry(i)
+		info, err := root.Lstat(entry)
+		if errors.Is(err, os.ErrNotExist) {
+			if progress != nil {
+				progress.read.Add(1)
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			if progress != nil {
+				progress.read.Add(1)
+			}
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(name string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			f, err := root.OpenFile(name, syscall.O_NOFOLLOW|os.O_RDONLY|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				record(err)
+				return
+			}
+			record(errors.Join(f.Sync(), f.Close()))
+			if progress != nil {
+				progress.read.Add(1)
+			}
+		}(entry)
+	}
+	wg.Wait()
+	return firstErr
+}
+
+// syncTransaction flushes directory and file metadata after the commit moves
+// entries into place. syncfs batches the work; the fallback syncs each unique
+// parent directory once.
+func syncTransaction(root *os.Root, dirs map[string]bool) error {
+	if err := syncFilesystem(root); err == nil {
+		return nil
+	} else if !syncUnsupported(err) {
+		return err
+	}
+	for dir := range dirs {
+		if err := syncDir(root, dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func ownedPath(name string) bool {
 	return validPath(name) && (strings.HasPrefix(name, "usr/") || strings.HasPrefix(name, "etc/") ||
 		strings.HasPrefix(name, "boot/")) && name != "etc/spk" && !strings.HasPrefix(name, "etc/spk/")
@@ -311,9 +420,10 @@ func targetCommand(ctx context.Context, target, command, argument string, ui *te
 	var size int64
 	if tx.Install {
 		if strings.Contains(argument, "/") {
-			ui.step("Verifying and extracting", filepath.Base(argument), nil)
+			progress := &progressCount{files: true}
+			ui.step("Validating package contents", filepath.Base(argument), progress)
 			var m metadata
-			m, operationErr = planInstall(ctx, root, &db, &tx, argument, nil)
+			m, operationErr = planInstall(ctx, root, &db, &tx, argument, nil, progress)
 			if operationErr == nil {
 				ui.packageLine(m, false)
 				installed, size = 1, m.InstalledSize
@@ -328,12 +438,19 @@ func targetCommand(ctx context.Context, target, command, argument string, ui *te
 	if operationErr == nil {
 		operationErr = ctx.Err()
 	}
-	if operationErr == nil && (command != "update" || installed > 0) {
+	committing := operationErr == nil && (command != "update" || installed > 0)
+	if committing && tx.Install {
+		staging := &progressCount{files: true}
+		staging.total.Store(int64(len(tx.Files) - len(tx.Keep)))
+		ui.step("Staging files", "", staging)
+		operationErr = syncStaged(root, &tx, staging)
+	}
+	if operationErr == nil && committing {
 		progress := &progressCount{files: true}
 		progress.total.Store(int64(len(tx.Files) - len(tx.Keep)))
 		if tx.Install {
 			ui.line("Installed size  " + byteSize(size))
-			ui.step("Installing files", "", progress)
+			ui.step("Committing transaction", "", progress)
 		} else {
 			ui.step("Removing files", argument, progress)
 		}
@@ -345,7 +462,7 @@ func targetCommand(ctx context.Context, target, command, argument string, ui *te
 		return errors.Join(operationErr, err)
 	}
 	if operationErr == nil {
-		ui.step("Finishing transaction", "", nil)
+		ui.step("Installation complete", "", nil)
 	}
 	if err := errors.Join(operationErr, recoverTransaction(root, saved.Generation)); err != nil {
 		return err
@@ -355,16 +472,21 @@ func targetCommand(ctx context.Context, target, command, argument string, ui *te
 	case command == "update" && installed == 0:
 		ui.completion("No upgrades available.")
 	case tx.Install && installed == 1:
-		ui.completion(fmt.Sprintf("Installed 1 package (%s)", byteSize(size)))
+		ui.completion("Installation complete: 1 package (" + byteSize(size) + ")")
 	case tx.Install:
-		ui.completion(fmt.Sprintf("Installed %d packages (%s)", installed, byteSize(size)))
+		ui.completion(fmt.Sprintf("Installation complete: %d packages (%s)", installed, byteSize(size)))
 	default:
 		ui.completion("Removed " + argument)
 	}
 	return nil
 }
 
-func planInstall(ctx context.Context, root *os.Root, db *database, tx *transaction, archive string, expected *record) (metadata, error) {
+var copyBuffers = sync.Pool{New: func() any {
+	buf := make([]byte, 1<<20)
+	return &buf
+}}
+
+func planInstall(ctx context.Context, root *os.Root, db *database, tx *transaction, archive string, expected *record, progress *progressCount) (metadata, error) {
 	if !strings.HasSuffix(archive, ".spk") {
 		return metadata{}, errors.New("expected a local .spk package")
 	}
@@ -381,49 +503,61 @@ func planInstall(ctx context.Context, root *os.Root, db *database, tx *transacti
 		return metadata{}, errors.New("local package must be a regular file")
 	}
 	start := len(tx.Files)
+	if tx.trusted == nil {
+		tx.trusted = map[string]error{}
+	}
 	members := map[string]installedFile{}
 	dirs := map[string]bool{}
 	hash := sha256.New()
-	m, err := scanPackage(io.TeeReader(contextReader{ctx, input}, hash), func(h *tar.Header, name string, content io.Reader) error {
+	m, err := scanPackage(io.TeeReader(contextReader{ctx, input}, hash), func(h *tar.Header, name string, content io.Reader) (string, error) {
 		if name == "usr" || name == "etc" || name == "boot" {
 			if h.Typeflag != tar.TypeDir {
-				return fmt.Errorf("top-level path %q must be a directory", name)
+				return "", fmt.Errorf("top-level path %q must be a directory", name)
 			}
 		} else if !ownedPath(name) {
-			return fmt.Errorf("package path %q is reserved or outside usr, etc and boot", name)
+			return "", fmt.Errorf("package path %q is reserved or outside usr, etc and boot", name)
 		}
 		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
 			dirs[dir] = true
 		}
 		if h.Typeflag == tar.TypeDir {
 			if h.Mode != 0755 {
-				return fmt.Errorf("package directory %q must have mode 0755", name)
+				return "", fmt.Errorf("package directory %q must have mode 0755", name)
 			}
 			dirs[name] = true
-			return nil
+			return "", nil
 		}
 		staged := txEntry(len(tx.Files))
 		var file installedFile
+		var digest string
 		if h.Typeflag == tar.TypeSymlink {
 			if err := root.Symlink(h.Linkname, staged); err != nil {
-				return err
+				return "", err
 			}
-			file = installedFile{Mode: uint32(os.ModeSymlink), Hash: fmt.Sprintf("%x", sha256.Sum256([]byte(h.Linkname)))}
+			digest = fmt.Sprintf("%x", sha256.Sum256([]byte(h.Linkname)))
+			file = installedFile{Mode: uint32(os.ModeSymlink), Hash: digest}
 		} else {
 			f, err := root.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 			if err != nil {
-				return err
+				return "", err
 			}
-			hash := sha256.New()
-			_, copyErr := io.Copy(io.MultiWriter(f, hash), content)
-			if err := errors.Join(copyErr, f.Chmod(os.FileMode(h.Mode)), f.Sync(), f.Close()); err != nil {
-				return err
+			fileHash := sha256.New()
+			buf := copyBuffers.Get().(*[]byte)
+			_, copyErr := io.CopyBuffer(io.MultiWriter(f, fileHash), content, *buf)
+			copyBuffers.Put(buf)
+			if err := errors.Join(copyErr, f.Chmod(os.FileMode(h.Mode)), f.Close()); err != nil {
+				return "", err
 			}
-			file = installedFile{Mode: uint32(h.Mode), Hash: fmt.Sprintf("%x", hash.Sum(nil))}
+			digest = fmt.Sprintf("%x", fileHash.Sum(nil))
+			file = installedFile{Mode: uint32(h.Mode), Hash: digest}
 		}
 		members[name] = file
 		tx.Files = append(tx.Files, name)
-		return nil
+		if progress != nil {
+			progress.total.Add(1)
+			progress.read.Add(1)
+		}
+		return digest, nil
 	})
 	if err != nil {
 		return metadata{}, err
@@ -510,7 +644,7 @@ func prepareReplacement(root *os.Root, tx *transaction, i int, name string, owne
 	if !ownedPath(name) {
 		return fmt.Errorf("invalid owned path %q", name)
 	}
-	if err := trustedParents(root, name); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := trustedParentsCached(root, name, tx.trusted); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	info, err := root.Lstat(name)
@@ -617,6 +751,7 @@ func planRemove(ctx context.Context, root *os.Root, db *database, tx *transactio
 			return fmt.Errorf("%s depends on %s", other.Metadata.Name, name)
 		}
 	}
+	cache := map[string]error{}
 	for name, file := range p.Files {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -624,7 +759,7 @@ func planRemove(ctx context.Context, root *os.Root, db *database, tx *transactio
 		if !ownedPath(name) {
 			return fmt.Errorf("invalid owned path %q", name)
 		}
-		if err := trustedParents(root, name); err != nil {
+		if err := trustedParentsCached(root, name, cache); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
@@ -657,6 +792,10 @@ func planRemove(ctx context.Context, root *os.Root, db *database, tx *transactio
 }
 
 func trustedParents(root *os.Root, name string) error {
+	return trustedParentsCached(root, name, nil)
+}
+
+func trustedParentsCached(root *os.Root, name string, cache map[string]error) error {
 	parent := path.Dir(name)
 	if parent == "." {
 		return nil
@@ -664,6 +803,20 @@ func trustedParents(root *os.Root, name string) error {
 	var prefix string
 	for component := range strings.SplitSeq(parent, "/") {
 		prefix = path.Join(prefix, component)
+		if cache != nil {
+			if err, ok := cache[prefix]; ok {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			err := trustedDir(root, prefix)
+			cache[prefix] = err
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		if err := trustedDir(root, prefix); err != nil {
 			return err
 		}
@@ -709,14 +862,14 @@ func commitTransaction(root *os.Root, db *database, tx transaction, progress *pr
 			return err
 		}
 	}
+	dirs := map[string]bool{}
 	for _, dir := range tx.Dirs {
 		if err := root.Mkdir(dir, 0755); err != nil {
 			return err
 		}
-		if err := syncDir(root, path.Dir(dir)); err != nil {
-			return err
-		}
+		dirs[path.Dir(dir)] = true
 	}
+	var removeAfter []string
 	for i, name := range tx.Files {
 		if tx.Keep[i] {
 			continue
@@ -735,32 +888,38 @@ func commitTransaction(root *os.Root, db *database, tx transaction, progress *pr
 				return fmt.Errorf("%q changed during upgrade", name)
 			}
 			if remove {
-				err = root.Remove(name)
-			} else {
-				err = replaceFile(root, entry, name)
-			}
-			if err != nil {
+				removeAfter = append(removeAfter, name)
+			} else if err := replaceFile(root, entry, name); err != nil {
 				return err
 			}
+			dirs[path.Dir(name)] = true
 		} else if tx.Install {
 			if err := root.Link(entry, name); err != nil {
 				return err
 			}
+			dirs[path.Dir(name)] = true
 		} else {
 			if err := root.Link(name, entry); err != nil {
 				return err
 			}
-			if err := syncDir(root, txDir); err != nil {
-				return err
-			}
+			removeAfter = append(removeAfter, name)
+			dirs[path.Dir(name)] = true
+		}
+		progress.read.Add(1)
+	}
+	if len(removeAfter) > 0 {
+		// The backup links in txDir must be durable before originals are unlinked.
+		if err := syncDir(root, txDir); err != nil {
+			return err
+		}
+		for _, name := range removeAfter {
 			if err := root.Remove(name); err != nil {
 				return err
 			}
 		}
-		if err := syncDir(root, path.Dir(name)); err != nil {
-			return err
-		}
-		progress.read.Add(1)
+	}
+	if err := syncTransaction(root, dirs); err != nil {
+		return err
 	}
 	if err := root.Rename(txDir+"/next", dbPath); err != nil {
 		return err

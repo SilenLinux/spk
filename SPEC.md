@@ -202,12 +202,15 @@ in the README.
 SPK records metadata, owned paths, modes and fingerprints in
 `var/lib/spk/installed.json` inside the target. JSON keeps this small
 database inspectable. An exclusive file lock serializes operations. The
-journal and staged files share the target filesystem. The database is
-replaced atomically after file changes have been synced. If an operation
-stops early, the next command uses the journal and database generation to
-restore the previous state or finish cleanup. This requires a filesystem
-with hard links and directory sync support. The target must be dedicated
-to SPK while a transaction is running.
+journal and staged files share the target filesystem. Each regular file is
+hashed once while it is staged. Before the journal is written, staged files
+are flushed with one `syncfs` call, with a bounded parallel `fdatasync`
+fallback on filesystems that do not support it. Commit flushes the touched
+directories in one batch before replacing the database atomically. If an
+operation stops early, the next command uses the journal and database
+generation to restore the previous state or finish cleanup. This requires a
+filesystem with hard links and directory sync support. The target must be
+dedicated to SPK while a transaction is running.
 
 Install refuses existing unowned files. Removal preserves edited files
 under `etc/` and leaves shared directories in place. It refuses to remove
@@ -221,3 +224,34 @@ same transaction journal as installs. Kernel and initramfs lifecycle
 management is pending. To package a staged tree, run
 `spk pack METADATA.toml ROOT`. It generates the regular file manifest,
 calculates installed size and validates the resulting archive.
+
+## Self-update release format
+
+Official SPK releases are published at
+`https://github.com/SilenLinux/spk/releases`. The latest stable release
+provides these assets:
+
+- `spk-linux-x86_64`: static x86_64 SPK executable.
+- `spk-update.json`: signed release manifest.
+- `spk-update.json.sig`: detached raw Ed25519 signature over the exact
+  manifest bytes.
+- `spk-linux-x86_64.sha256`: conventional SHA-256 checksum file.
+- `spk-bootstrap.sh`, `spk-bootstrap.sh.sig` and
+  `spk-bootstrap.sh.sha256`: one-time bootstrap script and verification data.
+- `spk-release-key.pub`: public release verification key.
+
+The manifest has `version`, `architecture`, `filename`, `sha256`, `size`,
+`bootstrap_filename`, `bootstrap_sha256`, `bootstrap_size` and `key_id`.
+The version is strict `major.minor.patch` without prerelease suffixes.
+The tag is `v` plus that version. The embedded release key is
+`silen-spk-release-2026` with raw public key
+`ef398b646071d6db36623e79d2f9465855a7d1420890749b5333818ad15d309c`.
+The private key stays outside Git in an owner-only file.
+
+`spk up` and `spk self-update` use the GitHub latest-release endpoint, reject
+drafts, prereleases and downgrades, verify the detached manifest signature
+with the embedded key, verify the binary size and SHA-256 while downloading,
+take the transaction lock, keep `/var/lib/spk/self-update/spk.backup`, replace
+the resolved installed executable atomically and run it with `--version` to
+validate the update. Failed validation restores the backup. Temporary files
+are removed on errors or interruption.

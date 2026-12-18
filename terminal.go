@@ -165,19 +165,23 @@ func (t *terminal) draw() {
 		n := t.progress.read.Load()
 		total := t.progress.total.Load()
 		if t.progress.files {
-			suffix = fmt.Sprintf("  %d/%d files", n, total)
+			if total > 0 {
+				suffix = fmt.Sprintf("  %d/%d files", n, total)
+			} else {
+				suffix = fmt.Sprintf("  %d files", n)
+			}
 		} else {
 			suffix = "  " + byteSize(t.progress.base+n)
 		}
-		if total > 0 && !t.progress.files {
+		if total > 0 {
 			percent := min(n, total) * 100 / total
-			filled := int(percent) / 10
-			bar := strings.Repeat("=", filled) + strings.Repeat("-", 10-filled)
-			if t.unicode {
-				bar = strings.Repeat("━", filled) + strings.Repeat("─", 10-filled)
-			}
 			suffix += fmt.Sprintf("  %3d%%", percent)
-			if width >= 55 {
+			if !t.progress.files && width >= 55 {
+				filled := int(percent) / 10
+				bar := strings.Repeat("=", filled) + strings.Repeat("-", 10-filled)
+				if t.unicode {
+					bar = strings.Repeat("━", filled) + strings.Repeat("─", 10-filled)
+				}
 				suffix += " [" + bar + "]"
 			}
 		}

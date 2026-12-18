@@ -33,22 +33,26 @@ func assemblyPlan(archives []string, output io.Writer) error {
 		hash := sha256.New()
 		files := map[string]bool{}
 		dirs := map[string]bool{}
-		m, err := scanPackage(io.TeeReader(f, hash), func(h *tar.Header, name string, _ io.Reader) error {
+		m, err := scanPackage(io.TeeReader(f, hash), func(h *tar.Header, name string, content io.Reader) (string, error) {
 			for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
 				dirs[dir] = true
 			}
 			if h.Typeflag == tar.TypeDir {
 				if h.Mode != 0755 {
-					return fmt.Errorf("directory %q must have mode 0755", name)
+					return "", fmt.Errorf("directory %q must have mode 0755", name)
 				}
 				dirs[name] = true
 			} else {
 				if !ownedPath(name) {
-					return fmt.Errorf("reserved package path %q", name)
+					return "", fmt.Errorf("reserved package path %q", name)
 				}
 				files[name] = true
 			}
-			return nil
+			hash := sha256.New()
+			if _, err := io.Copy(hash, content); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%x", hash.Sum(nil)), nil
 		})
 		f.Close()
 		if err != nil {
