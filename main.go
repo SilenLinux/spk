@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-var version = "0.2.0"
+var version = "0.2.1"
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `spk `+version+` - Silen package manager

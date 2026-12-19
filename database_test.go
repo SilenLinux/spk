@@ -240,3 +240,95 @@ func TestAssemblyPlan(t *testing.T) {
 		}
 	}
 }
+
+func TestSPKExecutableTakeover(t *testing.T) {
+	newSPK := localPackage(t, "spk", "", testEntry{"root/usr/bin/spk", tar.TypeReg, "new binary"})
+	runOK := func(t *testing.T, root string, args ...string) {
+		t.Helper()
+		var diag bytes.Buffer
+		if status := run(append([]string{"--root", root}, args...), &bytes.Buffer{}, &diag); status != 0 {
+			t.Fatalf("%v: %s", args, &diag)
+		}
+	}
+	readDB := func(t *testing.T, root string) database {
+		t.Helper()
+		system, err := openTarget(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer system.Close()
+		var db database
+		if err := readState(system, dbPath, &db); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+
+	t.Run("unowned", func(t *testing.T) {
+		root := testRoot(t)
+		if err := os.MkdirAll(filepath.Join(root, "usr/bin"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "usr/bin/spk"), []byte("old binary"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		runOK(t, root, "get", newSPK)
+		if data, err := os.ReadFile(filepath.Join(root, "usr/bin/spk")); err != nil || string(data) != "new binary" {
+			t.Fatalf("usr/bin/spk = %q, %v", data, err)
+		}
+		db := readDB(t, root)
+		if _, owned := db.Packages["spk"].Files["usr/bin/spk"]; !owned {
+			t.Fatal("spk does not own usr/bin/spk")
+		}
+	})
+
+	t.Run("base-files", func(t *testing.T) {
+		root := testRoot(t)
+		base := localPackage(t, "silen-base-files", "",
+			testEntry{"root/usr/bin/spk", tar.TypeReg, "old binary"},
+			testEntry{"root/etc/hostname", tar.TypeReg, "silen\n"})
+		runOK(t, root, "get", base)
+		runOK(t, root, "get", newSPK)
+		if data, err := os.ReadFile(filepath.Join(root, "usr/bin/spk")); err != nil || string(data) != "new binary" {
+			t.Fatalf("usr/bin/spk = %q, %v", data, err)
+		}
+		db := readDB(t, root)
+		if _, owned := db.Packages["silen-base-files"].Files["usr/bin/spk"]; owned {
+			t.Fatal("silen-base-files still owns usr/bin/spk")
+		}
+		if _, owned := db.Packages["spk"].Files["usr/bin/spk"]; !owned {
+			t.Fatal("spk does not own usr/bin/spk")
+		}
+	})
+
+	t.Run("other-owner", func(t *testing.T) {
+		root := testRoot(t)
+		other := localPackage(t, "other", "", testEntry{"root/usr/bin/spk", tar.TypeReg, "other"})
+		runOK(t, root, "get", other)
+		var diag bytes.Buffer
+		if status := run([]string{"--root", root, "get", newSPK}, &bytes.Buffer{}, &diag); status != 1 || !strings.Contains(diag.String(), "owned by other") {
+			t.Fatalf("status %d: %s", status, &diag)
+		}
+		if data, err := os.ReadFile(filepath.Join(root, "usr/bin/spk")); err != nil || string(data) != "other" {
+			t.Fatalf("usr/bin/spk = %q, %v", data, err)
+		}
+	})
+
+	t.Run("other-package", func(t *testing.T) {
+		root := testRoot(t)
+		other := localPackage(t, "other", "", testEntry{"root/usr/bin/spk", tar.TypeReg, "new binary"})
+		if err := os.MkdirAll(filepath.Join(root, "usr/bin"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "usr/bin/spk"), []byte("unowned"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		var diag bytes.Buffer
+		if status := run([]string{"--root", root, "get", other}, &bytes.Buffer{}, &diag); status != 1 || !strings.Contains(diag.String(), "existing file") {
+			t.Fatalf("status %d: %s", status, &diag)
+		}
+		if data, err := os.ReadFile(filepath.Join(root, "usr/bin/spk")); err != nil || string(data) != "unowned" {
+			t.Fatalf("usr/bin/spk = %q, %v", data, err)
+		}
+	})
+}

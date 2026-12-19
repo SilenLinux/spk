@@ -27,6 +27,7 @@ const (
 
 type installedPackage struct {
 	Metadata metadata
+	Branch   string `json:",omitempty"`
 	SHA256   string `json:",omitempty"`
 	Files    map[string]installedFile
 }
@@ -423,7 +424,7 @@ func targetCommand(ctx context.Context, target, command, argument string, ui *te
 			progress := &progressCount{files: true}
 			ui.step("Validating package contents", filepath.Base(argument), progress)
 			var m metadata
-			m, operationErr = planInstall(ctx, root, &db, &tx, argument, nil, progress)
+			m, operationErr = planInstall(ctx, root, &db, &tx, argument, nil, "", progress)
 			if operationErr == nil {
 				ui.packageLine(m, false)
 				installed, size = 1, m.InstalledSize
@@ -486,7 +487,7 @@ var copyBuffers = sync.Pool{New: func() any {
 	return &buf
 }}
 
-func planInstall(ctx context.Context, root *os.Root, db *database, tx *transaction, archive string, expected *record, progress *progressCount) (metadata, error) {
+func planInstall(ctx context.Context, root *os.Root, db *database, tx *transaction, archive string, expected *record, branch string, progress *progressCount) (metadata, error) {
 	if !strings.HasSuffix(archive, ".spk") {
 		return metadata{}, errors.New("expected a local .spk package")
 	}
@@ -609,10 +610,13 @@ func planInstall(ctx context.Context, root *os.Root, db *database, tx *transacti
 	slices.Sort(tx.Dirs)
 	legacy := db.Packages[legacyAudio]
 	transfer := tx.splitLegacyAudio && expected != nil && legacyAudioReceiver(m.Name)
+	legacySPK := m.Name == "spk"
 	for other, p := range db.Packages {
 		for name := range p.Files {
 			_, conflict := members[name]
-			if dirs[name] || (conflict && other != m.Name && !(transfer && other == legacyAudio)) {
+			transferOwner := (transfer && other == legacyAudio) ||
+				(legacySPK && name == "usr/bin/spk" && other == "silen-base-files")
+			if dirs[name] || (conflict && other != m.Name && !transferOwner) {
 				return metadata{}, fmt.Errorf("%q is owned by %s", name, other)
 			}
 		}
@@ -623,6 +627,17 @@ func planInstall(ctx context.Context, root *os.Root, db *database, tx *transacti
 		if !owned && transfer {
 			oldFile, owned = legacy.Files[name]
 			delete(legacy.Files, name)
+		}
+		if !owned && legacySPK && name == "usr/bin/spk" {
+			if base, exists := db.Packages["silen-base-files"]; exists {
+				if file, ownedByBase := base.Files[name]; ownedByBase {
+					oldFile, owned = file, true
+					delete(base.Files, name)
+				}
+			}
+			if !owned {
+				owned = true
+			}
 		}
 		if err := prepareReplacement(root, tx, i, name, owned, oldFile, members[name], false); err != nil {
 			return metadata{}, err
@@ -636,7 +651,7 @@ func planInstall(ctx context.Context, root *os.Root, db *database, tx *transacti
 			return metadata{}, err
 		}
 	}
-	db.Packages[m.Name] = installedPackage{Metadata: m, Files: members, SHA256: fmt.Sprintf("%x", hash.Sum(nil))}
+	db.Packages[m.Name] = installedPackage{Metadata: m, Branch: branch, Files: members, SHA256: fmt.Sprintf("%x", hash.Sum(nil))}
 	return m, nil
 }
 

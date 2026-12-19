@@ -255,3 +255,13 @@ take the transaction lock, keep `/var/lib/spk/self-update/spk.backup`, replace
 the resolved installed executable atomically and run it with `--version` to
 validate the update. Failed validation restores the backup. Temporary files
 are removed on errors or interruption.
+
+When the resolved installed executable is `/usr/libexec/spk/spk`, self-update
+also installs the same validated binary atomically at `/usr/bin/spk`. A
+missing `/usr/bin/spk` is created with the installed executable's ownership
+and mode, and an existing regular file keeps its own ownership and mode. An
+existing symlink that resolves to the executable is left unchanged; any
+other target at `/usr/bin/spk` is refused. When SPK is already at the latest
+version, this synchronization still runs so older image copies of
+`/usr/bin/spk` are replaced. Failure restores the previous `/usr/bin/spk`
+and the primary executable.

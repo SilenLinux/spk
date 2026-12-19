@@ -194,6 +194,19 @@ func TestRepositoryInstall(t *testing.T) {
 	}
 	check(0, "", "--root", root, "get", "hello")
 	check(0, "base 1.0-1\nhello 1.0-1\n", "--root", root, "ls")
+	system, err := openTarget(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var installed database
+	if err := readState(system, dbPath, &installed); err != nil {
+		system.Close()
+		t.Fatal(err)
+	}
+	system.Close()
+	if installed.Packages["hello"].Branch != "main" {
+		t.Fatalf("repository install branch = %q, want main", installed.Packages["hello"].Branch)
+	}
 	check(1, "hello depends on base", "--root", root, "rm", "base")
 	check(0, "", "--root", root, "rm", "hello")
 	check(0, "", "--root", root, "rm", "base")
@@ -517,5 +530,262 @@ func TestKernelHoldDoesNotBlockDependencyInstall(t *testing.T) {
 	}
 	if _, err := resolveChanges(records, installed, "linux"); err == nil {
 		t.Fatal("kernel upgrade was not held")
+	}
+}
+
+func TestLegacyDependentBranchCompatibility(t *testing.T) {
+	dep := metadata{Name: "libxext", Version: "1.3.7", Release: 2}
+	legacy := metadata{Name: "nvidia-580xx-utils", Version: "580.196.11", Release: 1, Architecture: "x86_64", Depends: []string{"libxext"}}
+	unknown := map[string]installedPackage{
+		"nvidia-580xx-utils": {Metadata: legacy},
+	}
+	changes, err := resolveChanges([]record{{metadata: dep}}, unknown, "libxext")
+	if err != nil || len(changes) != 1 || changes[0].Name != "libxext" {
+		t.Fatalf("unowned legacy dependent blocked dependency upgrade: %v, %v", changes, err)
+	}
+
+	branchRecord := record{metadata: metadata{Name: "dependent", Version: "2.0", Release: 1, Architecture: "x86_64", Depends: []string{"libxext"}},
+		Filename: "dependent-2.0-1-x86_64.spk", SHA256: strings.Repeat("a", 64)}
+	olderBranch := map[string]installedPackage{
+		"dependent": {Metadata: metadata{Name: "dependent", Version: "1.0", Release: 1, Architecture: "x86_64", Depends: []string{"libxext"}}},
+	}
+	records := []record{{metadata: dep}, branchRecord}
+	if _, err := resolveChanges(records, olderBranch, "libxext"); err != nil {
+		t.Fatalf("older legacy dependent blocked dependency upgrade: %v", err)
+	}
+
+	known := map[string]installedPackage{
+		"dependent": {Metadata: branchRecord.metadata, Branch: "main"},
+	}
+	if _, err := resolveChanges(records, known, "libxext"); err != nil {
+		t.Fatalf("matching main dependent blocked dependency upgrade: %v", err)
+	}
+	records[1].Filename = "dependent-2.0-2-x86_64.spk"
+	if _, err := resolveChanges(records, known, "libxext"); err == nil || !strings.Contains(err.Error(), "incompatible branches") {
+		t.Fatalf("known branch mismatch was not rejected: %v", err)
+	}
+	if _, err := resolveChanges([]record{{metadata: dep}}, known, "libxext"); err == nil || !strings.Contains(err.Error(), "incompatible branches") {
+		t.Fatalf("known branch dependent missing from branch was not rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		record record
+	}{
+		{"filename", record{metadata: branchRecord.metadata, Filename: "dependent-2.0-1-other.spk"}},
+		{"sha", record{metadata: branchRecord.metadata, Filename: "dependent-2.0-1-x86_64.spk", SHA256: strings.Repeat("b", 64)}},
+		{"depends", record{metadata: metadata{Name: "dependent", Version: "2.0", Release: 1, Architecture: "x86_64", Depends: []string{"libxext", "glibc"}},
+			Filename: "dependent-2.0-1-x86_64.spk"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := map[string]installedPackage{
+				"dependent": {Metadata: branchRecord.metadata, SHA256: strings.Repeat("a", 64)},
+			}
+			records := []record{{metadata: dep}, tc.record}
+			if _, err := resolveChanges(records, current, "libxext"); err == nil || !strings.Contains(err.Error(), "incompatible packages") {
+				t.Fatalf("same-version conflict was not rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestRepositoryUpgradeLegacySPKLayout(t *testing.T) {
+	key, secret, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSPK := versionedTestPackage(t, "spk", "0.2.0", "",
+		testEntry{"root/usr/libexec/spk/spk", tar.TypeReg, "old binary"},
+		testEntry{"root/usr/bin/spk-next", tar.TypeSymlink, "../libexec/spk/spk"},
+		testEntry{"root/usr/share/licenses/spk/LICENSE", tar.TypeReg, "license"})
+	baseFiles := localPackage(t, "silen-base-files", "",
+		testEntry{"root/usr/bin/spk", tar.TypeReg, "old image binary"},
+		testEntry{"root/etc/hostname", tar.TypeReg, "silen\n"})
+	next := versionedTestPackage(t, "spk", "0.2.1", "",
+		testEntry{"root/usr/libexec/spk/spk", tar.TypeReg, "new binary"},
+		testEntry{"root/usr/bin/spk-next", tar.TypeSymlink, "../libexec/spk/spk"},
+		testEntry{"root/usr/share/licenses/spk/LICENSE", tar.TypeReg, "license"})
+	nextData, err := os.ReadFile(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/"+filepath.Base(next) {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(nextData)
+	}))
+	defer server.Close()
+	transport := http.DefaultTransport
+	http.DefaultTransport = server.Client().Transport
+	defer func() { http.DefaultTransport = transport }()
+
+	root, config, cache := testRoot(t), t.TempDir(), t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", config)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	for _, dir := range []string{config, cache} {
+		if err := os.Mkdir(filepath.Join(dir, "spk"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(config, "spk/repository.toml"),
+		[]byte(fmt.Sprintf("url = %q\npublic_key = %q\n", server.URL, fmt.Sprintf("%x", key))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(testRecord("spk", "0.2.1"), "https://example.test", server.URL, 1)
+	body = strings.Replace(body, fmt.Sprintf("%064x", 1), fmt.Sprintf("%x", sha256.Sum256(nextData)), 1)
+	signed := []byte("SPK1 22\n" + body)
+	if err := os.WriteFile(filepath.Join(cache, "spk/index.signed"),
+		fmt.Appendf(nil, "%x\n%s", ed25519.Sign(secret, signed), signed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(args ...string) {
+		t.Helper()
+		var diag bytes.Buffer
+		if status := run(append([]string{"--root", root}, args...), &bytes.Buffer{}, &diag); status != 0 {
+			t.Fatalf("%v: %s", args, &diag)
+		}
+	}
+	check("get", baseFiles)
+	check("get", oldSPK)
+	check("get", "spk")
+	if data, err := os.ReadFile(filepath.Join(root, "usr/libexec/spk/spk")); err != nil || string(data) != "new binary" {
+		t.Fatalf("/usr/libexec/spk/spk = %q, %v", data, err)
+	}
+	if target, err := os.Readlink(filepath.Join(root, "usr/bin/spk-next")); err != nil || target != "../libexec/spk/spk" {
+		t.Fatalf("/usr/bin/spk-next = %q, %v", target, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "usr/bin/spk")); err != nil || string(data) != "old image binary" {
+		t.Fatalf("/usr/bin/spk = %q, %v", data, err)
+	}
+	system, err := openTarget(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer system.Close()
+	var db database
+	if err := readState(system, dbPath, &db); err != nil {
+		t.Fatal(err)
+	}
+	p := db.Packages["spk"]
+	if p.Metadata.Version != "0.2.1" || p.Branch != "main" || len(p.Files) != 3 {
+		t.Fatalf("installed spk = %#v", p)
+	}
+	if _, owned := p.Files["usr/bin/spk"]; owned {
+		t.Fatal("0.2.1 package claimed /usr/bin/spk")
+	}
+	if _, owned := db.Packages["silen-base-files"].Files["usr/bin/spk"]; !owned {
+		t.Fatal("silen-base-files lost /usr/bin/spk")
+	}
+}
+
+func TestRepositoryUpgradeFutureSPKOwnershipTakeover(t *testing.T) {
+	key, secret, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSPK := versionedTestPackage(t, "spk", "0.2.1", "",
+		testEntry{"root/usr/libexec/spk/spk", tar.TypeReg, "old binary"},
+		testEntry{"root/usr/bin/spk-next", tar.TypeSymlink, "../libexec/spk/spk"},
+		testEntry{"root/usr/share/licenses/spk/LICENSE", tar.TypeReg, "license"})
+	baseFiles := localPackage(t, "silen-base-files", "",
+		testEntry{"root/usr/bin/spk", tar.TypeReg, "old image binary"},
+		testEntry{"root/etc/hostname", tar.TypeReg, "silen\n"})
+	next := versionedTestPackage(t, "spk", "0.2.2", "",
+		testEntry{"root/usr/bin/spk", tar.TypeReg, "new binary"},
+		testEntry{"root/usr/share/licenses/spk/LICENSE", tar.TypeReg, "license"})
+	nextData, err := os.ReadFile(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/"+filepath.Base(next) {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(nextData)
+	}))
+	defer server.Close()
+	transport := http.DefaultTransport
+	http.DefaultTransport = server.Client().Transport
+	defer func() { http.DefaultTransport = transport }()
+
+	root, config, cache := testRoot(t), t.TempDir(), t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", config)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	for _, dir := range []string{config, cache} {
+		if err := os.Mkdir(filepath.Join(dir, "spk"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(config, "spk/repository.toml"),
+		[]byte(fmt.Sprintf("url = %q\npublic_key = %q\n", server.URL, fmt.Sprintf("%x", key))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(testRecord("spk", "0.2.2"), "https://example.test", server.URL, 1)
+	body = strings.Replace(body, fmt.Sprintf("%064x", 1), fmt.Sprintf("%x", sha256.Sum256(nextData)), 1)
+	signed := []byte("SPK1 22\n" + body)
+	if err := os.WriteFile(filepath.Join(cache, "spk/index.signed"),
+		fmt.Appendf(nil, "%x\n%s", ed25519.Sign(secret, signed), signed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(args ...string) {
+		t.Helper()
+		var diag bytes.Buffer
+		if status := run(append([]string{"--root", root}, args...), &bytes.Buffer{}, &diag); status != 0 {
+			t.Fatalf("%v: %s", args, &diag)
+		}
+	}
+	check("get", baseFiles)
+	check("get", oldSPK)
+	check("get", "spk")
+	if data, err := os.ReadFile(filepath.Join(root, "usr/bin/spk")); err != nil || string(data) != "new binary" {
+		t.Fatalf("usr/bin/spk = %q, %v", data, err)
+	}
+	for _, name := range []string{"usr/libexec/spk/spk", "usr/bin/spk-next"} {
+		if _, err := os.Lstat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			t.Fatalf("old SPK path %s remains: %v", name, err)
+		}
+	}
+	system, err := openTarget(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer system.Close()
+	var db database
+	if err := readState(system, dbPath, &db); err != nil {
+		t.Fatal(err)
+	}
+	p := db.Packages["spk"]
+	if p.Metadata.Version != "0.2.2" || p.Branch != "main" {
+		t.Fatalf("installed spk = %#v", p)
+	}
+	if _, owned := p.Files["usr/bin/spk"]; !owned || len(p.Files) != 2 {
+		t.Fatalf("spk files = %#v", p.Files)
+	}
+	if _, owned := db.Packages["silen-base-files"].Files["usr/bin/spk"]; owned {
+		t.Fatal("silen-base-files still owns usr/bin/spk")
+	}
+}
+
+func TestRepositoryInstallDoesNotClaimLegacyOrigin(t *testing.T) {
+	root := testRoot(t)
+	pkg := localPackage(t, "local-tool", "", testEntry{"root/usr/bin/local-tool", tar.TypeReg, "tool"})
+	var out, diag bytes.Buffer
+	if status := run([]string{"--root", root, "get", pkg}, &out, &diag); status != 0 {
+		t.Fatalf("local install: %s", &diag)
+	}
+	system, err := openTarget(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer system.Close()
+	var db database
+	if err := readState(system, dbPath, &db); err != nil {
+		t.Fatal(err)
+	}
+	if db.Packages["local-tool"].Branch != "" {
+		t.Fatalf("local package branch = %q", db.Packages["local-tool"].Branch)
 	}
 }

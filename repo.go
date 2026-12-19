@@ -632,7 +632,7 @@ func installFromRepository(ctx context.Context, root *os.Root, db *database, tx 
 		downloaded += n
 		ui.step("Verifying archive checksum", detail, nil)
 		ui.step("Validating package contents", detail, nil)
-		m, err := planInstall(ctx, root, db, tx, archive, &r, nil)
+		m, err := planInstall(ctx, root, db, tx, archive, &r, repo.branch, nil)
 		if err != nil {
 			return 0, 0, fmt.Errorf("%s: %w", r.Name, err)
 		}
@@ -759,9 +759,20 @@ func resolveChanges(records []record, installed map[string]installedPackage, req
 				continue
 			}
 			r, inBranch := latest[name]
-			if !inBranch || r.Filename != current.Metadata.filename() ||
-				(current.SHA256 != "" && current.SHA256 != r.SHA256) || !slices.Equal(r.Depends, current.Metadata.Depends) {
-				return nil, fmt.Errorf("upgrading %s would mix incompatible branches with installed dependent %s", dep, name)
+			if !inBranch {
+				if current.Branch != "" {
+					return nil, fmt.Errorf("upgrading %s would mix incompatible branches with installed dependent %s", dep, name)
+				}
+				continue
+			}
+			identityDiffers := r.Filename != current.Metadata.filename() ||
+				(current.SHA256 != "" && current.SHA256 != r.SHA256) || !slices.Equal(r.Depends, current.Metadata.Depends)
+			if current.Branch != "" {
+				if identityDiffers {
+					return nil, fmt.Errorf("upgrading %s would mix incompatible branches with installed dependent %s", dep, name)
+				}
+			} else if comparePackage(r.metadata, current.Metadata) == 0 && identityDiffers {
+				return nil, fmt.Errorf("upgrading %s would mix incompatible packages with installed dependent %s", dep, name)
 			}
 		}
 	}

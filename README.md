@@ -43,9 +43,11 @@ configuration is preserved if the upstream file is unchanged. If both versions
 changed, reconcile the local configuration before retrying.
 
 Older Silen installations can install the `spk` package and run
-`sudo spk-next update` to use the current updater alongside the copy
-provided by the installation image. SPK transfers ownership of the old
-combined audio payload to its split packages in one update transaction.
+`sudo spk-next update` once to activate the current updater. This replaces
+the package copy at `/usr/libexec/spk/spk` and also installs the verified
+binary at `/usr/bin/spk`, so `sudo spk up` works afterwards on installations
+whose old `/usr/bin/spk` came from the image. SPK transfers ownership of the
+old combined audio payload to its split packages in one update transaction.
 
 `sudo spk up` (or `sudo spk self-update`) updates the SPK executable itself
 from the latest stable release at
@@ -53,8 +55,11 @@ from the latest stable release at
 downgrades, verifies the signed release manifest with the built-in release
 key, checks the binary SHA-256, preserves permissions and ownership, keeps a
 recoverable copy at `/var/lib/spk/self-update/spk.backup`, and restores the
-previous binary if the new one fails validation. `spk --version` prints the
-version, architecture and release key.
+previous binary if the new one fails validation. When started from
+`/usr/libexec/spk/spk`, it also keeps `/usr/bin/spk` in sync, including when
+the SPK version is already current. An existing `/usr/bin/spk` symlink that
+resolves to the updated executable is left in place. `spk --version` prints
+the version, architecture and release key.
 
 Existing systems can install this updater once with the bootstrap script.
 Download it and its detached signature, verify both with OpenSSL, then run
