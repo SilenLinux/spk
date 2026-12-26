@@ -187,12 +187,23 @@ func TestRepositoryInstall(t *testing.T) {
 		}
 	}
 	check(0, "", "sync")
-	check(1, "dependency cycle", "--root", root, "get", "cycle-a")
+	check(0, "base 1.0", "search", "--exact", "base")
+	check(2, "--branch requires", "get", "./file.spk", "hello", "--branch", "testing")
+	check(2, "branch", "get", "hello", "base", "--branch", "bogus")
+	check(1, "invalid repository package", "--root", root, "get", "hello", "")
+	check(1, "no package matching", "search", "--exact", "bas")
+	check(1, "invalid repository package", "--root", root, "get", "./local.spk", "hello")
+	check(1, "missing from this branch", "--root", root, "get", "hello", "absent")
+	check(1, "dependency cycle", "--root", root, "get", "hello", "cycle-a")
+	check(1, "does not match the signed SHA-256", "--root", root, "get", "hello", "bad")
+	if _, err := os.Stat(filepath.Join(root, "usr/bin/hello")); !os.IsNotExist(err) {
+		t.Fatalf("first target survived failed transaction: %v", err)
+	}
 	check(1, "does not match the signed SHA-256", "--root", root, "get", "bad")
 	if _, err := os.Stat(filepath.Join(root, "usr/bin/base")); !os.IsNotExist(err) {
 		t.Fatalf("dependency left behind after failed install: %v", err)
 	}
-	check(0, "", "--root", root, "get", "hello")
+	check(0, "", "--root", root, "get", "base", "hello", "hello")
 	check(0, "base 1.0-1\nhello 1.0-1\n", "--root", root, "ls")
 	system, err := openTarget(root)
 	if err != nil {

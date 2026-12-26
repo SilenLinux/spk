@@ -134,7 +134,7 @@ func (f *updateFixture) backupContent(t *testing.T) []byte {
 }
 
 func TestSelfUpdateInstallsAndKeepsBackup(t *testing.T) {
-	f := newUpdateFixture(t, "0.2.2", nil)
+	f := newUpdateFixture(t, "0.2.3", nil)
 	if err := runSelfUpdate(context.Background(), f.opts, testUI()); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestSelfUpdateUpToDateAndDowngrade(t *testing.T) {
 
 func TestSelfUpdateRefusesPrereleaseAndBadSignature(t *testing.T) {
 	t.Run("prerelease flag", func(t *testing.T) {
-		f := newUpdateFixture(t, "0.2.2", func(_ *releaseManifest, r *githubRelease) { r.Prerelease = true })
+		f := newUpdateFixture(t, "0.2.3", func(_ *releaseManifest, r *githubRelease) { r.Prerelease = true })
 		if err := runSelfUpdate(context.Background(), f.opts, testUI()); err == nil || !strings.Contains(err.Error(), "prerelease") {
 			t.Fatalf("expected prerelease error, got %v", err)
 		}
@@ -202,7 +202,7 @@ func TestSelfUpdateRefusesPrereleaseAndBadSignature(t *testing.T) {
 		}
 	})
 	t.Run("bad signature", func(t *testing.T) {
-		f := newUpdateFixture(t, "0.2.2", nil)
+		f := newUpdateFixture(t, "0.2.3", nil)
 		f.sig = bytes.Clone(f.sig)
 		f.sig[0] ^= 1
 		if err := runSelfUpdate(context.Background(), f.opts, testUI()); err == nil || !strings.Contains(err.Error(), "signature") {
@@ -215,7 +215,7 @@ func TestSelfUpdateRefusesPrereleaseAndBadSignature(t *testing.T) {
 }
 
 func TestSelfUpdateRejectsChecksumMismatchAndCleansTemp(t *testing.T) {
-	f := newUpdateFixture(t, "0.2.2", func(m *releaseManifest, _ *githubRelease) {
+	f := newUpdateFixture(t, "0.2.3", func(m *releaseManifest, _ *githubRelease) {
 		m.SHA256 = strings.Repeat("b", 64)
 	})
 	if err := runSelfUpdate(context.Background(), f.opts, testUI()); err == nil || !strings.Contains(err.Error(), "SHA-256") {
@@ -234,7 +234,7 @@ func TestSelfUpdateRejectsChecksumMismatchAndCleansTemp(t *testing.T) {
 }
 
 func TestSelfUpdateRestoresOnFailedValidation(t *testing.T) {
-	f := newUpdateFixture(t, "0.2.2", nil)
+	f := newUpdateFixture(t, "0.2.3", nil)
 	_, secret, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -253,12 +253,12 @@ func TestSelfUpdateRestoresOnFailedValidation(t *testing.T) {
 	f.override = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/releases/latest":
-			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.2.2"})
-		case "/download/v0.2.2/" + releaseManifestName:
+			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.2.3"})
+		case "/download/v0.2.3/" + releaseManifestName:
 			_, _ = w.Write(f.manifestB)
-		case "/download/v0.2.2/" + releaseSignature:
+		case "/download/v0.2.3/" + releaseSignature:
 			_, _ = w.Write(f.sig)
-		case "/download/v0.2.2/" + releaseBinaryName:
+		case "/download/v0.2.3/" + releaseBinaryName:
 			_, _ = w.Write(bad)
 		default:
 			http.NotFound(w, r)
@@ -284,16 +284,16 @@ func TestSelfUpdateRestoresOnFailedValidation(t *testing.T) {
 }
 
 func TestSelfUpdateInterruptedDownloadCleansTemp(t *testing.T) {
-	f := newUpdateFixture(t, "0.2.2", nil)
+	f := newUpdateFixture(t, "0.2.3", nil)
 	f.override = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/releases/latest":
-			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.2.2"})
-		case "/download/v0.2.2/" + releaseManifestName:
+			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.2.3"})
+		case "/download/v0.2.3/" + releaseManifestName:
 			_, _ = w.Write(f.manifestB)
-		case "/download/v0.2.2/" + releaseSignature:
+		case "/download/v0.2.3/" + releaseSignature:
 			_, _ = w.Write(f.sig)
-		case "/download/v0.2.2/" + releaseBinaryName:
+		case "/download/v0.2.3/" + releaseBinaryName:
 			w.Header().Set("Content-Length", "100000")
 			_, _ = w.Write([]byte("partial"))
 		default:
@@ -317,7 +317,7 @@ func TestSelfUpdateInterruptedDownloadCleansTemp(t *testing.T) {
 }
 
 func TestSelfUpdateWaitsForTransactionLock(t *testing.T) {
-	f := newUpdateFixture(t, "0.2.2", nil)
+	f := newUpdateFixture(t, "0.2.3", nil)
 	state := filepath.Join(f.root, "var/lib/spk")
 	if err := os.MkdirAll(state, 0700); err != nil {
 		t.Fatal(err)
@@ -367,7 +367,7 @@ func newLibexecUpdateFixture(t *testing.T, latest string) *updateFixture {
 }
 
 func TestSelfUpdateMigratesLibexecLayout(t *testing.T) {
-	f := newLibexecUpdateFixture(t, "0.2.2")
+	f := newLibexecUpdateFixture(t, "0.2.3")
 	canonical := filepath.Join(f.root, "usr/bin/spk")
 	legacy := []byte("#!/bin/sh\necho 'spk 0.1.0'\n")
 	if err := os.WriteFile(canonical, legacy, 0750); err != nil {
@@ -413,7 +413,7 @@ func TestSelfUpdateMigratesLibexecLayout(t *testing.T) {
 }
 
 func TestSelfUpdateLibexecSymlinkCanonical(t *testing.T) {
-	f := newLibexecUpdateFixture(t, "0.2.2")
+	f := newLibexecUpdateFixture(t, "0.2.3")
 	canonical := filepath.Join(f.root, "usr/bin/spk")
 	if err := os.Remove(canonical); err != nil {
 		t.Fatal(err)
@@ -471,7 +471,7 @@ func TestSelfUpdateLibexecUpToDateSyncsCanonical(t *testing.T) {
 }
 
 func TestSelfUpdateLibexecRestoresBothOnValidationFailure(t *testing.T) {
-	f := newLibexecUpdateFixture(t, "0.2.2")
+	f := newLibexecUpdateFixture(t, "0.2.3")
 	canonical := filepath.Join(f.root, "usr/bin/spk")
 	legacy := []byte("#!/bin/sh\necho 'spk 0.1.1'\n")
 	if err := os.WriteFile(canonical, legacy, 0755); err != nil {
@@ -495,12 +495,12 @@ func TestSelfUpdateLibexecRestoresBothOnValidationFailure(t *testing.T) {
 	f.override = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/releases/latest":
-			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.2.2"})
-		case "/download/v0.2.2/" + releaseManifestName:
+			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.2.3"})
+		case "/download/v0.2.3/" + releaseManifestName:
 			_, _ = w.Write(f.manifestB)
-		case "/download/v0.2.2/" + releaseSignature:
+		case "/download/v0.2.3/" + releaseSignature:
 			_, _ = w.Write(f.sig)
-		case "/download/v0.2.2/" + releaseBinaryName:
+		case "/download/v0.2.3/" + releaseBinaryName:
 			_, _ = w.Write(bad)
 		default:
 			http.NotFound(w, r)

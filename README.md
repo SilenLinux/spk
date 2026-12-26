@@ -30,6 +30,11 @@ Ed25519 `public_key` in `~/.config/spk/repository.toml` or
 `spk search hello`. With a synced index, `spk --root "$target" get hello`
 resolves and installs dependencies too.
 
+Use `spk search --exact nss` to find one package by name.
+`sudo spk get nspr nss` resolves all requested names and their dependencies
+in one transaction. A trailing `--branch testing` applies to the whole
+request. Install local archive paths one at a time.
+
 On independent Silen, run `spk branch` to see the active branch. Main is
 the default. Use `sudo spk branch testing` or `sudo spk branch main` to
 change it, then use `sudo spk sync` to refresh that branch's signed

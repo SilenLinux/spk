@@ -542,8 +542,8 @@ func queryRepository(ctx context.Context, command, term string, ui *terminal) er
 			_, err = fmt.Fprintf(ui.out, "%s %s-%d %s\nBranch: %s\nDepends: %s\nFile: %s\nSHA256: %s\n",
 				ui.paint("94", r.Name), r.Version, r.Release, r.Architecture, repo.branch, strings.Join(r.Depends, " "), r.Filename, r.SHA256)
 			return err
-		case "search", "ls":
-			if strings.Contains(r.Name, term) {
+		case "search", "ls", "exact":
+			if r.Name == term || (command != "exact" && strings.Contains(r.Name, term)) {
 				found = true
 				if _, err := fmt.Fprintf(ui.out, "%s %s-%d\n", ui.paint("94", r.Name), r.Version, r.Release); err != nil {
 					return err
@@ -557,10 +557,7 @@ func queryRepository(ctx context.Context, command, term string, ui *terminal) er
 	return nil
 }
 
-func installFromRepository(ctx context.Context, root *os.Root, db *database, tx *transaction, name string, native bool, ui *terminal, overrides ...string) (int, int64, error) {
-	if name != "" && !packageName.MatchString(name) {
-		return 0, 0, fmt.Errorf("invalid package name %q", name)
-	}
+func installFromRepository(ctx context.Context, root *os.Root, db *database, tx *transaction, names []string, native bool, ui *terminal, overrides ...string) (int, int64, error) {
 	repo, key, cache, err := localRepository(native, overrides...)
 	if err != nil {
 		return 0, 0, err
@@ -589,7 +586,7 @@ func installFromRepository(ctx context.Context, root *os.Root, db *database, tx 
 		}
 		return 0, 0, fmt.Errorf("cached %s index: %w", repo.branch, err)
 	}
-	if name == "" {
+	if len(names) == 0 {
 		if linux, installed := db.Packages["linux"]; installed {
 			if available, ok := newestRecords(idx.Records)["linux"]; ok && comparePackage(available.metadata, linux.Metadata) > 0 {
 				ui.line("Kernel update held. The installed boot files require a coordinated update.")
@@ -597,12 +594,15 @@ func installFromRepository(ctx context.Context, root *os.Root, db *database, tx 
 		}
 	}
 	ui.step("Resolving dependencies", repo.branch, nil)
-	packages, err := resolveChanges(idx.Records, db.Packages, name)
+	packages, err := resolveChanges(idx.Records, db.Packages, names...)
 	if err != nil {
 		return 0, 0, fmt.Errorf("%s branch: %w", repo.branch, err)
 	}
-	if name != "" && len(packages) == 0 {
-		return 0, 0, fmt.Errorf("%s is already installed", name)
+	if len(names) > 0 && len(packages) == 0 {
+		if len(names) > 1 {
+			return 0, 0, errors.New("all requested packages are already installed")
+		}
+		return 0, 0, fmt.Errorf("%s is already installed", names[0])
 	}
 	if combinedAudioInstalled(db.Packages) {
 		for _, r := range packages {
@@ -613,7 +613,7 @@ func installFromRepository(ctx context.Context, root *os.Root, db *database, tx 
 		}
 	}
 	for _, r := range packages {
-		ui.packageLine(r.metadata, name != "" && r.Name != name)
+		ui.packageLine(r.metadata, len(names) > 0 && !slices.Contains(names, r.Name))
 	}
 	var downloaded, size int64
 	for i, r := range packages {
@@ -674,12 +674,10 @@ func legacyAudioReceiver(name string) bool {
 	return name == "pipewire" || name == "wireplumber" || name == "lua54"
 }
 
-func resolveChanges(records []record, installed map[string]installedPackage, requested string) ([]record, error) {
+func resolveChanges(records []record, installed map[string]installedPackage, requested ...string) ([]record, error) {
 	latest := newestRecords(records)
-	var targets []string
-	if requested != "" {
-		targets = append(targets, requested)
-	} else {
+	targets := requested
+	if len(requested) == 0 {
 		for name, current := range installed {
 			if r, ok := latest[name]; name != "linux" && ok && comparePackage(r.metadata, current.Metadata) > 0 {
 				targets = append(targets, name)
@@ -709,7 +707,7 @@ func resolveChanges(records []record, installed map[string]installedPackage, req
 		if current, exists := installed[name]; exists {
 			order := comparePackage(r.metadata, current.Metadata)
 			if name == "linux" && order > 0 {
-				if requested == name {
+				if slices.Contains(requested, name) {
 					return errors.New("linux requires a coordinated bootloader and initramfs update")
 				}
 				seen[name] = done

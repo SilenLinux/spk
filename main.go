@@ -12,18 +12,18 @@ import (
 	"time"
 )
 
-var version = "0.2.1"
+var version = "0.2.2"
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `spk `+version+` - Silen package manager
 
 Usage:
   spk [--plain] COMMAND
-  spk get PACKAGE [--branch main|testing]
+  spk get PACKAGE... [--branch main|testing]
   spk branch [main|testing]
   spk rm PACKAGE
   spk ls [-a]
-  spk search PACKAGE
+  spk search [--exact] PACKAGE
   spk info PACKAGE
   spk sync
   spk update
@@ -69,9 +69,9 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			return usage("--root requires an absolute directory path")
 		}
 		if len(args) == 2 && (args[1] == "ls" || args[1] == "update") {
-			err = targetCommand(ctx, args[0], args[1], "", ui)
-		} else if len(args) == 3 && (args[1] == "get" || args[1] == "rm") {
-			err = targetCommand(ctx, args[0], args[1], args[2], ui)
+			err = targetCommand(ctx, args[0], args[1], nil, ui)
+		} else if (len(args) >= 3 && args[1] == "get") || (len(args) == 3 && args[1] == "rm") {
+			err = targetCommand(ctx, args[0], args[1], args[2:], ui)
 		} else {
 			return usage("--root expects a path followed by get, rm, ls or update")
 		}
@@ -112,16 +112,27 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		}
 		err = branchCommand(branch, stdout)
 	case "verify", "search", "info", "get", "rm":
-		var branch string
-		if command == "get" && len(args) == 3 && args[1] == "--branch" {
-			branch = args[2]
-			if err := validateBranch(branch); err != nil {
-				return usage(err.Error())
+		if command == "get" {
+			var branch string
+			if len(args) >= 3 && args[len(args)-2] == "--branch" {
+				branch = args[len(args)-1]
+				if err := validateBranch(branch); err != nil {
+					return usage(err.Error())
+				}
+				args = args[:len(args)-2]
+				if strings.Contains(args[0], "/") {
+					return usage("--branch requires a repository package name")
+				}
 			}
-			if strings.Contains(args[0], "/") {
-				return usage("--branch requires a repository package name")
+			if len(args) == 0 {
+				return usage("get expects at least one package")
 			}
-			args = args[:1]
+			err = targetCommand(ctx, "", command, args, ui, branch)
+			break
+		}
+		if command == "search" && len(args) == 2 && args[0] == "--exact" {
+			command = "exact"
+			args = args[1:]
 		}
 		if len(args) != 1 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 			return usage(command + " expects one argument")
@@ -129,15 +140,15 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		switch command {
 		case "verify":
 			err = verifyFile(args[0], stdout)
-		case "get", "rm":
-			err = targetCommand(ctx, "", command, args[0], ui, branch)
+		case "rm":
+			err = targetCommand(ctx, "", command, args, ui)
 		default:
 			err = queryRepository(ctx, command, args[0], ui)
 		}
 	case "ls":
 		switch {
 		case len(args) == 0:
-			err = targetCommand(ctx, "", command, "", ui)
+			err = targetCommand(ctx, "", command, nil, ui)
 		case len(args) == 1 && args[0] == "-a":
 			err = queryRepository(ctx, command, "", ui)
 		default:
@@ -158,7 +169,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		case "sync":
 			err = queryRepository(ctx, command, "", ui)
 		default:
-			err = targetCommand(ctx, "", command, "", ui)
+			err = targetCommand(ctx, "", command, nil, ui)
 		}
 	default:
 		return usage("unknown command " + command)

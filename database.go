@@ -344,7 +344,18 @@ func ownedPath(name string) bool {
 		strings.HasPrefix(name, "boot/")) && name != "etc/spk" && !strings.HasPrefix(name, "etc/spk/")
 }
 
-func targetCommand(ctx context.Context, target, command, argument string, ui *terminal, overrides ...string) error {
+func targetCommand(ctx context.Context, target, command string, args []string, ui *terminal, overrides ...string) error {
+	var argument string
+	if len(args) > 0 {
+		argument = args[0]
+	}
+	if command == "get" && (len(args) != 1 || !strings.Contains(argument, "/")) {
+		for _, name := range args {
+			if !packageName.MatchString(name) {
+				return fmt.Errorf("invalid repository package name %q", name)
+			}
+		}
+	}
 	if command != "ls" {
 		ui.start()
 		defer ui.finish()
@@ -430,7 +441,7 @@ func targetCommand(ctx context.Context, target, command, argument string, ui *te
 				installed, size = 1, m.InstalledSize
 			}
 		} else {
-			installed, size, operationErr = installFromRepository(ctx, root, &db, &tx, argument, native, ui, overrides...)
+			installed, size, operationErr = installFromRepository(ctx, root, &db, &tx, args, native, ui, overrides...)
 		}
 	} else {
 		ui.step("Checking removal", argument, nil)
